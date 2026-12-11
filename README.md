@@ -1,0 +1,81 @@
+# Patchloop
+
+Patchloop turns a development prompt into a reviewed Git patch. It plans the change, works in a separate Git worktree, runs configured checks, and requests an independent review. Failed checks or review findings go back to the developer agent for a bounded number of attempts.
+
+## Quick start
+
+Use Python 3.12+, Git with a configured author identity, and a signed-in Codex CLI. A registered agent can replace Codex.
+
+```sh
+python -m pip install .
+patchloop run "Preserve empty fields in the CSV export and add a regression test"
+```
+
+Run the command from any directory in a Git repo with an initial commit. Patchloop starts from the current commit and leaves changes in the source checkout intact. The default workflow asks you to approve the plan and shows any configured check commands at that point. Use `--yes` to approve the plan and checks up front. Product questions still pause the run. The result includes the worktree, branch, commit, and patch path.
+
+```sh
+patchloop run --agent codex --light-model luna "Update the CLI help"
+patchloop run --agent claude "Explain invalid options in CLI errors"
+patchloop status RUN_ID
+patchloop resume RUN_ID --approve
+patchloop resume RUN_ID --answer "Preserve rows with empty fields"
+patchloop retry RUN_ID
+patchloop abort RUN_ID
+```
+
+Use `--json` for one machine-readable response without interactive prompts. Use `--prompt-file FILE` or `--prompt-file -` for long instructions. Run data and agent commands are stored locally under `~/.local/state/patchloop`. Set `PATCHLOOP_HOME` to use another directory.
+
+The Python distribution is named `patchloop-dev`. The executable is `patchloop`.
+
+## Publish a GitHub draft PR
+
+The default delivery is local. To publish a completed run, install and authenticate the GitHub CLI, then preview the draft against a branch on the selected GitHub.com remote.
+
+```sh
+patchloop publish RUN_ID --remote origin --base main
+patchloop publish RUN_ID --remote origin --base main --approve APPROVAL_CODE
+```
+
+The preview shows the destination, title, and body. The approval code binds that draft to the reviewed commit and the current remote base. A matching approval pushes the reviewed commit and opens a draft PR. Repeating the command reuses an existing open PR for the same commit. If the base moves, regenerate the preview. If the merge base differs from the one reviewed, run Patchloop from the updated base.
+
+## Choose or add an agent
+
+Codex uses Astra for planning and review, and Sol for development. With `--light-model luna`, Luna takes the first development turn, and corrective turns use Sol. Claude Code uses Sonnet. Use `--model MODEL` to override the selected agent's model for a run.
+
+```sh
+patchloop agent list
+patchloop agent add grok -- /path/to/grok-wrapper
+patchloop run --agent grok "Add pagination to the list command"
+patchloop agent remove grok
+```
+
+Register a trusted executable and any arguments after `--`. Patchloop runs it in the worktree and sends the role instructions and expected JSON schema on stdin. The command must return one JSON object on stdout and can use stderr for logs. If the CLI expects a prompt argument, include a literal `'{prompt}'` argument in the registration. The command can also receive `'{role}'` and `'{model}'` as arguments, or read `PATCHLOOP_ROLE`, `PATCHLOOP_MODEL`, and `PATCHLOOP_MODE` from its environment. Add `--model MODEL` before `--` to set a registered model. A wrapper can adapt a CLI that emits a different output format.
+
+Custom commands run with your account's permissions. The wrapper is responsible for honoring the requested read or write mode. Codex uses a read-only sandbox for planning and review and a worktree-scoped sandbox for development. A custom executable compatible with the Codex or Claude command format can use `agent add --protocol codex` or `agent add --protocol claude`.
+
+## Configure checks
+
+Optionally commit a `patchloop.toml` file in the project root. Patchloop reads the commands from the commit used as the run's base.
+
+```toml
+checks = [
+  ["python", "-m", "pytest", "-q"],
+]
+```
+
+Each check is a command with a list of arguments. Install any project dependencies needed by those commands. With no commands configured, checks are reported as `SKIPPED`. An unavailable required command is reported as `INCOMPLETE`.
+
+## Repository memory
+
+Patchloop creates `.patchloop/memory/` in the main checkout and keeps the notes in an ignored `notes.json` file. Linked worktrees use the same notes. Separate repositories have separate memory.
+
+Each run uses up to six entries as context for planning, development, and review. Task-word matches are preferred, with room for reminders and a recent workflow. After successful delivery, the reviewer can record up to three brief English observations or verified recurring procedures for future runs. Entries hold at most 180 characters, repeated observations refresh the existing entry, and the store holds up to 48 entries. When space runs out, the least recently observed automatic entry makes room. Manually added entries are kept until you remove them.
+
+```sh
+patchloop memory add --kind reminder "Keep the billing fixture offline."
+patchloop memory add --kind workflow "Run the CSV round-trip tests after changing export."
+patchloop memory list
+patchloop memory forget ENTRY_ID
+```
+
+Write manual entries in English. Use `--kind note` for a durable repository convention. A workflow entry gives the agent context. Commands still come from the approved plan and the project's configured checks.

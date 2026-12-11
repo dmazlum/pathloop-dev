@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patchloop-dev"
+version = "0.1.0"
+description = "Build, check, and review a Git change from one prompt."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = ["langgraph>=1.2", "langgraph-checkpoint-sqlite>=3.1"]
+
+[project.urls]
+Repository = "https://github.com/dmazlum/pathloop-dev"
+Issues = "https://github.com/dmazlum/pathloop-dev/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=9"]
+
+[project.scripts]
+patchloop = "patchloop.cli:main"
+
+[tool.setuptools]
+packages = ["patchloop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

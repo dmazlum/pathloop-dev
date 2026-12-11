@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from contextlib import nullcontext
+from pathlib import Path
+from uuid import uuid4
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+
+from . import agents, github, memory, workflow
+from .runtime import PatchloopError, exclusive, git
+
+RUN_ID = re.compile(r"[0-9a-f]{32}")
+AGENT_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="patchloop", description="Develop a change from one prompt.")
+    parser.add_argument("--json", action="store_true", help="Print one JSON result.")
+    subs = parser.add_subparsers(dest="command", required=True)
+    run = subs.add_parser("run", help="Start a development run.")
+    run.add_argument("prompt", nargs="?")
+    run.add_argument("--prompt-file", metavar="PATH", help="Read the prompt from PATH or - for stdin.")
+    run.add_argument("--repo", type=Path, default=Path.cwd())
+    run.add_argument("--agent", default=os.environ.get("PATCHLOOP_AGENT", "codex"))
+    run.add_argument("--model", help="Override the model for this run.")
+    run.add_argument("--light-model", choices=["sol", "luna"], default="sol",
+                     help="Opt into Luna for the first Codex development turn.")
+    run.add_argument("--yes", action="store_true", help="Approve the development plan and listed checks.")
+    for name in ("status", "resume", "retry", "abort"):
+        command = subs.add_parser(name)
+        command.add_argument("run_id")
+        if name == "resume":
+            response = command.add_mutually_exclusive_group(required=True)
+            response.add_argument("--approve", action="store_true")
+            response.add_argument("--answer")
+    publish = subs.add_parser("publish", help="Preview or approve a GitHub draft pull request.")
+    publish.add_argument("run_id")
+    publish.add_argument("--remote", default="origin")
+    publish.add_argument("--base", required=True, help="GitHub target branch.")
+    publish.add_argument("--approve", metavar="CODE", help="Approve the exact preview identified by CODE.")
+    agent = subs.add_parser("agent", help="Register and list agent CLI commands.")
+    operations = agent.add_subparsers(dest="operation", required=True)
+    add = operations.add_parser("add", help="Register a trusted CLI. Use -- before its command.")
+    add.add_argument("name")
+    add.add_argument("--protocol", choices=["custom", "codex", "claude"], default="custom")
+    add.add_argument("--model")
+    operations.add_parser("list")
+    operations.add_parser("remove").add_argument("name")
+    storage = subs.add_parser("memory", help="Manage compact notes for the current repository.")
+    storage.add_argument("--repo", type=Path, default=Path.cwd())
+    memory_commands = storage.add_subparsers(dest="operation", required=True)
+    remember = memory_commands.add_parser("add", help="Record a short English entry.")
+    remember.add_argument("text")
+    remember.add_argument("--kind", choices=memory.KINDS, default="note")
+    memory_commands.add_parser("list")
+    memory_commands.add_parser("forget").add_argument("id")
+    return parser
+
+
+def _agent_command(home: Path, args, command: list[str]) -> dict:
+    if args.operation == "list":
+        definitions = {**agents.registry(home), **agents.BUILTINS}
+        return {"status": "ok", "agents": definitions}
+    if not AGENT_NAME.fullmatch(args.name) or args.name in agents.BUILTINS:
+        raise PatchloopError("Choose a custom agent name using lowercase letters, numbers, dashes or underscores.")
+    with exclusive(home / "agents.lock"):
+        entries = agents.registry(home)
+        if args.operation == "add":
+            if not command or not command[0]:
+                raise PatchloopError("Supply the CLI command after --.")
+            model = args.model
+            if args.protocol == "claude" and not model:
+                model = "sonnet"
+            entries[args.name] = {"command": command, "protocol": args.protocol, "model": model}
+        elif args.name in entries:
+            del entries[args.name]
+        else:
+            raise PatchloopError(f"Unknown custom agent: {args.name}")
+        agents.save_registry(home, entries)
+    return {"status": "ok", "agent": args.name, "operation": args.operation}
+
+
+def _checks(repo: Path, base: str) -> list[list[str]]:
+    if not git(repo, "ls-tree", base, "--", "patchloop.toml").strip():
+        return []
+    try:
+        commands = tomllib.loads(git(repo, "show", f"{base}:patchloop.toml")).get("checks", [])
+    except ValueError as error:
+        raise PatchloopError(f"Invalid patchloop.toml: {error}") from error
+    if not isinstance(commands, list) or any(
+        not isinstance(command, list) or not command or
+        any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command)
+        for command in commands
+    ):
+        raise PatchloopError("patchloop.toml checks must be a list of nonempty argument lists.")
+    return commands
+
+
+def _repo_root(path: Path) -> Path:
+    return Path(git(path.resolve(), "rev-parse", "--show-toplevel").strip())
+
+
+def _memory_command(args) -> dict:
+    root = memory.repository_root(_repo_root(args.repo))
+    if args.operation == "list":
+        return {"status": "ok", "memory": list(reversed(memory.load(root)))}
+    if args.operation == "add":
+        entry = memory.add(root, args.kind, args.text)
+        return {"status": "ok", "memory": [entry]}
+    if not memory.forget(root, args.id):
+        raise PatchloopError(f"Unknown memory entry: {args.id}")
+    return {"status": "ok", "forgotten": args.id}
+
+
+def _initialize(home: Path, args) -> workflow.Run:
+    if args.prompt is not None and args.prompt_file:
+        raise PatchloopError("Provide the prompt as text or through --prompt-file.")
+    prompt = args.prompt
+    if args.prompt_file:
+        prompt = sys.stdin.read() if args.prompt_file == "-" else Path(args.prompt_file).read_text()
+    if not prompt or not prompt.strip():
+        raise PatchloopError("Supply a nonempty development prompt.")
+    repo = _repo_root(args.repo)
+    base = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    run_id = uuid4().hex
+    agent = agents.resolve(args.agent, agents.registry(home), args.model, args.light_model)
+    memory_repo = memory.repository_root(repo)
+    return {
+        "run_id": run_id, "prompt": prompt, "repo": str(repo), "base": base,
+        "worktree": str(home / "runs" / run_id / "worktree"),
+        "branch": f"patchloop/{run_id}", "yes": args.yes, "checks": _checks(repo, base),
+        "agent": agent, "memory_repo": str(memory_repo),
+        "memory_entries": memory.select(memory.load(memory_repo, initialize=True), prompt),
+    }
+
+
+def _snapshot(state) -> dict:
+    values = state.values
+    result = {key: values[key] for key in (
+        "run_id", "repo", "base", "branch", "plan", "summary", "results", "feedback",
+        "review", "patch", "reviewed_commit", "calls", "publication",
+    ) if key in values}
+    if "agent" in values:
+        result["agent"] = values["agent"]["name"]
+    worktree = values.get("worktree")
+    if worktree and (Path(worktree) / ".git").exists():
+        result["worktree"] = worktree
+    result["status"] = values.get("outcome", "interrupted" if state.interrupts else "pending")
+    if state.interrupts and "outcome" not in values:
+        result["gate"] = state.interrupts[0].value
+    if state.next and "outcome" not in values:
+        result["next"] = list(state.next)
+    return result
+
+
+def _response(args, state):
+    if state.values.get("outcome"):
+        raise PatchloopError("This run is already finished.")
+    if args.command == "retry":
+        if not state.next or state.interrupts:
+            raise PatchloopError("This run has no failed step to retry.")
+        return None
+    if not state.interrupts:
+        raise PatchloopError("This run is not awaiting a response.")
+    kind = state.interrupts[0].value["kind"]
+    if kind == "approval" and args.approve:
+        return Command(resume={"approve": True})
+    if kind == "questions" and args.answer and args.answer.strip():
+        return Command(resume={"answer": args.answer})
+    raise PatchloopError("Use --approve for plan approval and --answer for questions.")
+
+
+def _print_status(result: dict, *, stream=sys.stdout) -> None:
+    if "draft" in result:
+        draft = result["draft"]
+        print(f"Draft PR for {draft['repository']}  {draft['branch']} → {draft['base']}", file=stream)
+        print(f"\n{draft['title']}\n\n{draft['body']}", file=stream)
+        print(f"Approval code  {draft['approval']}", file=stream)
+        return
+    if "memory" in result:
+        for entry in result["memory"]:
+            print(f"{entry['id']}  {entry['kind']}  {entry['text']}", file=stream)
+        if not result["memory"]:
+            print("No repository memory yet.", file=stream)
+        return
+    if "forgotten" in result:
+        print(f"Forgot memory entry {result['forgotten']}.", file=stream)
+        return
+    if "agents" in result:
+        for name, definition in result["agents"].items():
+            print(f"{name}\t{definition['protocol']}\t{definition['command'][0]}", file=stream)
+        return
+    if "operation" in result:
+        print(f"{result['operation']}: {result['agent']}", file=stream)
+        return
+    print(f"{result.get('run_id', 'patchloop')}  {result['status']}", file=stream)
+    gate = result.get("gate", {})
+    if gate.get("kind") == "questions":
+        for question in gate["questions"]:
+            print(f"  {question}", file=stream)
+    elif gate.get("kind") == "approval":
+        plan = gate["plan"]
+        print(plan["summary"], file=stream)
+        for item in [*plan["steps"], *plan["criteria"]]:
+            print(f"  - {item}", file=stream)
+        for check in gate["checks"]:
+            print(f"  Check  {check!r}", file=stream)
+    for key in ("worktree", "patch", "summary", "error"):
+        if key in result:
+            print(f"  {result[key]}", file=stream)
+    if "publication" in result:
+        print(f"  {result['publication']['url']}", file=stream)
+    for check in result.get("results", []):
+        print(f"  {check['status']}  {check.get('command', check.get('detail'))}", file=stream)
+        if check["status"] == "INCOMPLETE":
+            print(f"    {check['detail']}", file=stream)
+    for feedback in result.get("feedback", []) if result["status"] == "blocked" else ():
+        print(f"  {feedback}", file=stream)
+
+
+def _run(home: Path, args) -> dict:
+    initial = _initialize(home, args) if args.command == "run" else None
+    run_id = initial["run_id"] if initial else args.run_id
+    if not RUN_ID.fullmatch(run_id):
+        raise PatchloopError("Invalid run ID.")
+    directory = home / "runs" / run_id
+    database = directory / "state.db"
+    if not initial and not database.is_file():
+        raise PatchloopError(f"Unknown run: {run_id}")
+    config = {"configurable": {"thread_id": run_id}}
+    lock = nullcontext() if args.command == "status" else exclusive(directory / "run.lock")
+    with lock, SqliteSaver.from_conn_string(str(database)) as saver:
+        graph = workflow.build(saver)
+        state = graph.get_state(config)
+        if args.command == "status":
+            return _snapshot(state)
+        if args.command == "publish":
+            if state.values.get("outcome") != "done":
+                raise PatchloopError("Finish the local run before publishing a pull request.")
+            path = workflow.checked_worktree(state.values)
+            draft = github.preview(state.values, path, args.remote, args.base)
+            if not args.approve:
+                return {"status": "preview", "run_id": run_id, "draft": draft}
+            if args.approve != draft["approval"]:
+                raise PatchloopError("The approval code no longer matches. Generate a new preview.")
+            url = github.publish(path, draft)
+            publication = {"url": url, "repository": draft["repository"], "base": draft["base"]}
+            graph.update_state(config, {"publication": publication}, as_node="remember")
+            return {"status": "published", "run_id": run_id, "publication": publication}
+        if args.command == "abort":
+            if state.values.get("outcome"):
+                raise PatchloopError("This run is already finished.")
+            graph.update_state(config, {"outcome": "aborted"})
+            return _snapshot(graph.get_state(config))
+        request = initial if initial else _response(args, state)
+        while True:
+            try:
+                graph.invoke(request, config, durability="sync")
+            except (PatchloopError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                return {
+                    **_snapshot(graph.get_state(config)), "run_id": run_id,
+                    "status": "error", "error": str(error) or "Interrupted.",
+                }
+            result = _snapshot(graph.get_state(config))
+            if args.json or not sys.stdin.isatty() or result["status"] != "interrupted":
+                return result
+            _print_status(result, stream=sys.stderr)
+            try:
+                if result["gate"]["kind"] == "approval":
+                    text = input("Approve the plan? [y/N] ")
+                    if text.strip().lower() not in {"y", "yes"}:
+                        return result
+                    request = Command(resume={"approve": True})
+                else:
+                    answer = input("Answer (blank to resume later): ").strip()
+                    if not answer:
+                        return result
+                    request = Command(resume={"answer": answer})
+            except (EOFError, KeyboardInterrupt):
+                return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    agent_argv = []
+    if "--" in arguments and [arg for arg in arguments if arg != "--json"][:2] == ["agent", "add"]:
+        separator = arguments.index("--")
+        arguments, agent_argv = arguments[:separator], arguments[separator + 1:]
+    if "--json" in arguments:
+        arguments.remove("--json")
+        arguments.insert(0, "--json")
+    args = _parser().parse_args(arguments)
+    home = Path(os.environ.get("PATCHLOOP_HOME", "~/.local/state/patchloop")).expanduser().resolve()
+    try:
+        if args.command == "agent":
+            result = _agent_command(home, args, agent_argv)
+        elif args.command == "memory":
+            result = _memory_command(args)
+        else:
+            result = _run(home, args)
+    except (PatchloopError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        result = {"status": "error", "error": str(error)}
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        _print_status(result, stream=sys.stderr if result["status"] == "error" else sys.stdout)
+    return int(result["status"] in {"error", "blocked"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

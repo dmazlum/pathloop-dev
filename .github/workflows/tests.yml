@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install build
+      - run: python -m build
+      - run: |
+          python -m pip install "$(find dist -name '*.whl' -print -quit)[dev]"
+          snapshot="$(mktemp -d)"
+          cp -R tests "$snapshot/"
+          cd "$snapshot"
+          python -m pytest -q
+          patchloop agent list
