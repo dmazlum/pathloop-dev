@@ -14,14 +14,14 @@ from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from . import agents, config as project_config, delivery, doctor, github, memory, progress, runs, skill, workflow
+from . import agents, config as project_config, delivery, doctor, github, memory, onboarding, progress, runs, skill, workflow
 from .runtime import PatchloopError, exclusive, git
 
 AGENT_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="patchloop", description="Develop a change from one prompt.")
+    parser = argparse.ArgumentParser(prog="patchloop", description="Coordinate coding agents from planning to review.")
     parser.add_argument("--json", action="store_true", help="Print one JSON result.")
     subs = parser.add_subparsers(dest="command", required=True)
     run = subs.add_parser("run", help="Start a development run.")
@@ -77,8 +77,13 @@ def _parser() -> argparse.ArgumentParser:
     remember.add_argument("--kind", choices=memory.KINDS, default="note")
     memory_commands.add_parser("list")
     memory_commands.add_parser("forget").add_argument("id")
-    skills = subs.add_parser("skill", help="Install the Patchloop skill for coding agents.")
+    skills = subs.add_parser("skill", help="Install the Patchloop skill or set personal defaults.")
     skill_commands = skills.add_subparsers(dest="operation", required=True)
+    setup = skill_commands.add_parser("setup", help="Inspect or change personal defaults for new skill runs.")
+    action = setup.add_mutually_exclusive_group()
+    action.add_argument("--save", action="store_true", help="Replace all saved preferences and finish setup.")
+    action.add_argument("--reset", action="store_true", help="Ask again on the next new task.")
+    project_config.options(setup, setup=True)
     install = skill_commands.add_parser("install", help="Install the bundled skill.")
     install.add_argument("--agent", choices=[*skill.CLIENT_DIRECTORIES, "both"], default="both")
     install.add_argument("--scope", choices=["user", "project"], default="user")
@@ -191,6 +196,12 @@ def _response(args, state):
 
 
 def _print_status(result: dict, *, stream=sys.stdout) -> None:
+    if "configured" in result:
+        print("Skill setup complete." if result["configured"] else "Skill setup pending.", file=stream)
+        print("Available agents  " + (", ".join(result["available_agents"]) or "none"), file=stream)
+        for key, value in result["preferences"].items():
+            print(f"  {key}  {value}", file=stream)
+        return
     if "diagnostics" in result:
         for row in result["diagnostics"]:
             print(f"{row['status']:4}  {row['name']}  {row['detail']}", file=stream)
@@ -382,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
     home = Path(os.environ.get("PATCHLOOP_HOME", "~/.local/state/patchloop")).expanduser().resolve()
     try:
+        if getattr(args, "skill", False):
+            args.skill_defaults = onboarding.load(home) or {}
         if args.command == "doctor":
             result = doctor.diagnose(home, _repo_root(args.repo), args)
         elif args.command == "list":
@@ -393,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
             result = _agent_command(home, args, agent_argv)
         elif args.command == "memory":
             result = _memory_command(args)
+        elif args.command == "skill" and args.operation == "setup":
+            result = onboarding.setup(home, args)
         elif args.command == "skill":
             root = _repo_root(Path.cwd()) if args.scope == "project" else Path.home()
             result = {"status": "ok", "skills": skill.install(root, args.agent, replace=args.replace)}

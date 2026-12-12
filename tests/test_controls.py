@@ -284,3 +284,84 @@ def test_live_check_streams_before_exit_without_corrupting_json(project):
         assert proc.returncode == 0, (stdout, stderr)
         assert json.loads(stdout)["status"] == "done"
         assert marker.exists()
+
+
+def test_skill_setup_is_opt_in_shared_and_resettable(project, tmp_path):
+    repo, commit, call = project
+    commit()
+    home = tmp_path / "home"
+    setup = ("skill", "setup")
+    pending = call(*setup)
+    assert not pending["configured"] and pending["preferences"] == {}
+    assert "local" in pending["available_agents"]
+    assert not (home / "skill-defaults.json").exists()
+    assert call(*setup, "--save")["configured"]
+    assert call(*setup)["preferences"] == {}
+    saved = call(*setup, "--save", "--plan-agent", "planner", "--review-agent", "reviewer",
+                 "--develop-model", "custom", "--max-attempts", "4", "--no-auto-checks")
+    assert saved == call(*setup)
+    assert saved["preferences"] == {
+        "plan_agent": "planner", "review_agent": "reviewer", "develop_model": "custom",
+        "max_attempts": 4, "auto_checks": False,
+    }
+    assert not (home / "skill-defaults.json").stat().st_mode & 0o077
+    assert not call("list")["runs"]
+    assert not git(repo, "status", "--porcelain")
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    report = call("doctor", "--skill")
+    assert report["settings"]["max_attempts"] == 4
+    assert report["settings"]["checks_source"] == "disabled"
+    assert call("doctor")["settings"]["max_attempts"] == 3
+    run = call("run", "--skill", "Keep this request")
+    assert run["gate"]["kind"] == "approval"
+    assert run["roles"]["plan"]["agent"] == "planner"
+    assert not call(*setup, "--reset")["configured"]
+    assert not call(*setup)["configured"]
+    done = call("resume", run["run_id"], "--approve", run["gate"]["approval"])
+    assert done["status"] == "done"
+    assert [item["agent"] for item in done["calls"]] == ["planner", "local", "reviewer"]
+    assert done["calls"][1]["model"] == "custom"
+    assert call("run", "--skill", "Next task")["roles"]["plan"]["agent"] == "local"
+
+
+def test_skill_defaults_respect_project_flags_and_lower_budgets(project):
+    _, commit, call = project
+    commit('''max_attempts=6
+max_tokens=1000
+budget_usd=4
+checks=[["git", "status"]]
+[roles.review]
+agent="reviewer"''')
+    call("skill", "setup", "--save", "--agent", "planner", "--model", "personal",
+         "--no-auto-checks", "--max-attempts", "5", "--max-tokens", "1500", "--budget-usd", "2")
+    normal = call("run", "normal task")
+    assert normal["roles"]["develop"]["agent"] == "local"
+    assert normal["settings"]["budget_usd"] == 4
+    pending = call("run", "--skill", "new task")
+    assert pending["roles"]["develop"] == {"agent": "planner", "model": "personal"}
+    assert pending["roles"]["review"] == {"agent": "reviewer", "model": ""}
+    assert pending["settings"]["max_attempts"] == 6
+    assert pending["settings"]["max_tokens"] == 1000
+    assert pending["settings"]["budget_usd"] == 2
+    assert pending["gate"]["checks"] == [["git", "status"]]
+    override = call("doctor", "--skill", "--review-agent", "local", "--max-attempts", "9", "--max-tokens", "3000")
+    assert override["settings"]["roles"]["review"]["name"] == "local"
+    assert override["settings"]["max_attempts"] == 9
+    assert override["settings"]["max_tokens"] == 3000
+    assert call("skill", "setup")["preferences"]["max_tokens"] == 1500
+
+
+def test_invalid_skill_preferences_leave_existing_defaults_intact(project, tmp_path):
+    _, commit, call = project
+    commit()
+    saved = call("skill", "setup", "--save", "--max-attempts", "2")
+    for flags in (["--save", "--agent", "not-registered"], ["--save", "--max-attempts", "0"],
+                  ["--save", "--budget-usd", "nan"], ["--auto-checks"], ["--reset", "--agent", "local"]):
+        assert call("skill", "setup", *flags, code=1)["status"] == "error"
+        assert call("skill", "setup") == saved
+    path = tmp_path / "home" / "skill-defaults.json"
+    path.write_text('{"yes": true}')
+    assert call("run", "--skill", "example", code=1)["status"] == "error"
+    assert not call("list")["runs"]
+    assert call("doctor")["status"] == "ok"
+    assert not call("skill", "setup", "--reset")["configured"]

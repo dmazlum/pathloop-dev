@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Set personal defaults on the first new task in Codex or Claude Code. Inspect or reset them with `patchloop skill setup`.
+- Follow the new README quick start and the [full user guide](docs/guide.md).
 - Select agents and models per role. Configure check discovery, timeouts, attempts and review part size.
 - Inspect the environment with `doctor`, stream progress with `--live` and track usage with optional token and USD limits.
 - Review large patches in resumable parts and fast-forward the source branch with `apply`.

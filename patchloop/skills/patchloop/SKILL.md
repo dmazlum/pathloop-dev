@@ -1,24 +1,36 @@
 ---
 name: patchloop
-description: Use the Patchloop CLI to develop a requested change in a Git repository, continue a Patchloop run, or preview and publish its reviewed patch. Use when the user explicitly invokes Patchloop or asks to work with a Patchloop run.
+description: Use when the user invokes Patchloop, wants to set up its coding agents, or asks to start, continue, apply or publish a Patchloop run.
 ---
 
 # Patchloop
 
-Run the CLI from the target Git checkout. Patchloop owns the worktree, development loop, checks, review, and run state. Use the user's requested backend with `--agent` when specified. Otherwise use the configured default.
+Run the CLI in the target Git checkout. Keep the user's original brief and use their language. Patchloop manages the plan, isolated development, checks, review and saved state. Read JSON even on a nonzero exit. Let one command finish before starting another on the same run.
+
+## First task and personal settings
+
+Before **a new task** or an explicit setup request, run `patchloop --json skill setup`. This is read-only. Skip onboarding for existing runs, history, diagnostics and delivery. If `configured` is true, use the saved settings without asking again unless the user wants to change them.
+
+When setup is pending or requested:
+
+1. Use `available_agents` and `patchloop --json doctor --skill` to identify installed agents, selected roles, sign-in problems, detected commands and effective limits. Pass the intended `--repo` and any one-run overrides to doctor. If setup is requested outside a repository, defer project checks until the first task.
+2. In one short message, describe the actual defaults and offer **keep defaults**, **customize** or **skip for now**. Ask only about choices the user has not made. For example, “Codex will plan, implement and review. I found pytest. You have three development attempts and no spending limit. Keep these defaults across both clients, customize them, or skip setup for this task?” Adapt the example to real findings. Wait for an answer before saving or starting work.
+3. If customizing, ask together which agent or model should plan, develop and review, whether to discover checks automatically, how many development attempts to allow, and whether to set a token or USD limit. Offer advanced timeout, first-turn model and review size settings only if useful. Keep unspecified options at their defaults. Explain that explicit project checks take precedence and that USD limits require reported costs or configured prices. Never request secrets.
+4. To accept built-in and project defaults, run `patchloop --json skill setup --save` with no options. For custom preferences, include only the user's lasting choices, for example `patchloop --json skill setup --save --agent codex --review-agent claude --max-attempts 4 --max-tokens 100000`. Use `--no-auto-checks` to disable discovery. See `patchloop skill setup --help` for supported options. Saving replaces all preferences, so include unchanged preferences when editing. Keep task-specific overrides on the run command. If skipped, save nothing and continue the current task. Use `patchloop --json skill setup --reset` only on request.
+5. Confirm the effective settings with `patchloop --json doctor --skill` after changes. Surface failed checks or unavailable agents and any project settings that override preferences. For setup alone, stop here. Otherwise continue the original task without asking for the brief again.
 
 ## Start or continue
 
-- Use `patchloop --json doctor` to inspect the selected agents, authentication and project checks. Pass the same role flags as the intended run. Use `--plan-agent`, `--develop-agent`, `--review-agent` and the corresponding model flags when requested. Use `--live` for stderr progress if needed.
-- Start a new request with `patchloop --json run "<development brief>"`. Pass long or multiline briefs verbatim using `--prompt-file`. Include `--repo <path>` if the user names a different checkout. Use `--yes` only if the user has already authorized proceeding without a separate plan review.
-- For an existing run, start with `patchloop --json status <run-id>` and use that same ID to continue. Find missing IDs with `patchloop --json list --repo .`, optionally filtering by `--status` or `--limit`. Let each CLI command finish before starting another command for the same run. Read the JSON result even when the exit code is nonzero.
-- When `gate.kind` is `questions`, show the questions and pass the user's answer with `patchloop --json resume <run-id> --answer "<answer>"`. When it is `approval`, show the summary, steps, acceptance criteria, and configured check commands. Pass changes with `patchloop --json resume <run-id> --feedback "<requested changes>"` and present the revised plan. After the user approves the current plan, use `patchloop --json resume <run-id> --approve <code>` with the `gate.approval` from that exact plan. If the code is stale, show the current plan and ask again.
-- On a failed step, report the saved error, failed step and run ID. Once the cause is resolved, use `patchloop --json retry <run-id>` to retry the failed step. For `incomplete`, explain the unavailable or timed-out check and retry after the environment is fixed.
-- For `blocked`, show the findings. Use `patchloop --json retry <run-id>` to recheck after a manual fix or `patchloop --json resume <run-id> --feedback "<guidance>"` for another bounded repair under the approved plan. Use `abort` when the user asks to stop the run.
-- When the user requests cleanup, publish any requested PR first. Use `patchloop --json cleanup <run-id>` on a clean done or aborted run. Include `--delete-branch` only when the user wants the local branch removed. Preserve any files preventing cleanup.
-- If a budget stops the run, show saved usage. Raise the limit with `retry --max-tokens` or `retry --budget-usd` only when the user authorizes the increase. Keep unknown cost separate from estimated and reported cost.
-- On `done`, report the worktree, patch or reviewed commit, and check results. Preserve the distinction between passed, skipped, and incomplete checks. When the user asks to apply locally, preview with `patchloop --json apply <run-id> --dry-run` and use `patchloop --json apply <run-id>` to fast-forward the original branch. Preserve local changes if the command refuses.
+- Start with `patchloop --json run --skill "<development brief>"`. Use `--prompt-file` for long or multiline text and `--repo <path>` for another checkout. Preserve explicit agent, model and limit flags. Add `--live` for stderr progress if requested. Setup never grants approval. Use `--yes` only when the user has authorized skipping plan review for this task.
+- For existing runs, start with `patchloop --json status <run-id>`. Find missing IDs with `patchloop --json list --repo .`. Continue with the same ID.
+- For `gate.kind=questions`, ask the questions and use `patchloop --json resume <run-id> --answer "<answer>"`. For `approval`, present the summary, steps, criteria and check commands. Use `resume <run-id> --feedback "<changes>"` to revise. After approval, use `resume <run-id> --approve <code>` with the current `gate.approval`. Show any revised plan for fresh approval.
+- For `error` or `incomplete`, report the run ID and failed step or unavailable check. Once the cause is resolved, use `patchloop --json retry <run-id>`. Show saved usage if a budget stops the run. Raise a budget with `retry <run-id> --max-tokens N` or `--budget-usd N` only with authorization.
+- For `blocked`, show findings. Retry after a manual fix or use `resume <run-id> --feedback "<guidance>"` for another bounded repair. Use `abort` when the user asks to stop.
 
-## Publish a draft pull request
+## Deliver the result
 
-Use `patchloop --json publish <run-id> --remote <remote> --base <branch>` when the user asks for a GitHub PR. Show the destination, branch, title, and body from the returned draft. After the user approves that preview, repeat the command with `--approve <approval-code>` from the draft. If approval became stale, show the new preview before publishing. Report the resulting PR URL.
+On `done`, report the worktree, reviewed commit and check results. Distinguish passed, skipped and incomplete checks, and distinguish estimated, reported and unknown costs.
+
+- **Local update.** When requested, preview with `patchloop --json apply <run-id> --dry-run` and then use `patchloop --json apply <run-id>`. Preserve local changes if it refuses.
+- **GitHub draft.** When requested, use `patchloop --json publish <run-id> --remote <remote> --base <branch>`. Show the destination, branch, title and body. After the user approves that preview, repeat with `--approve <approval-code>` from the draft. For stale approval, show the updated preview and ask again. Report the PR URL.
+- **Cleanup.** When requested, publish any requested PR first. Use `patchloop --json cleanup <run-id>` on a clean done or aborted run. Add `--delete-branch` only if the user wants the local branch removed. Preserve files preventing cleanup.

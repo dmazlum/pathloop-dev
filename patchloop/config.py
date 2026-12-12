@@ -22,8 +22,10 @@ LIMITS = {
 }
 
 
-def options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--repo", type=Path, default=Path.cwd())
+def options(parser: argparse.ArgumentParser, *, setup: bool = False) -> None:
+    if not setup:
+        parser.add_argument("--repo", type=Path, default=Path.cwd())
+        parser.add_argument("--skill", action="store_true", help="Use personal defaults saved by the skill.")
     parser.add_argument("--agent", help="Override the agent for all roles.")
     parser.add_argument("--model", help="Override the model for all roles.")
     for role in ROLES:
@@ -91,6 +93,25 @@ def number(value, key: str):
     return value
 
 
+def validate_option(key: str, value):
+    if key in LIMITS:
+        _, low, high = LIMITS[key]
+        if type(value) is not int or not low <= value <= high:
+            raise PatchloopError(f"{key} must be an integer between {low} and {high}.")
+    elif key in ("max_tokens", "budget_usd"):
+        if number(value, key) <= 0 or key == "max_tokens" and type(value) is not int:
+            raise PatchloopError(f"Invalid {key}. Use a positive limit and whole tokens.")
+    elif key == "auto_checks":
+        if type(value) is not bool:
+            raise PatchloopError("auto_checks must be a boolean.")
+    elif key == "light_model":
+        if value not in ("luna", "sol"):
+            raise PatchloopError("light_model must be sol or luna.")
+    else:
+        _name(value, key)
+    return value
+
+
 def settings(repo: Path, base: str, args) -> dict:
     files = set(git(repo, "ls-tree", "--name-only", "-z", base).split("\0"))
     data = _document(repo, base, "patchloop.toml") if "patchloop.toml" in files else {}
@@ -98,22 +119,20 @@ def settings(repo: Path, base: str, args) -> dict:
                "pricing", "max_tokens", "budget_usd"}
     if unknown := data.keys() - allowed:
         raise PatchloopError(f"Unknown patchloop.toml settings: {', '.join(sorted(unknown))}")
+    personal = getattr(args, "skill_defaults", {})
     result = {}
-    for key, (default, low, high) in LIMITS.items():
+    for key, (default, _, _) in LIMITS.items():
         value = getattr(args, key)
         if value is None:
-            value = data.get(key, default)
-        if type(value) is not int or not low <= value <= high:
-            raise PatchloopError(f"{key} must be an integer between {low} and {high}.")
-        result[key] = value
+            value = data.get(key, personal.get(key, default))
+        result[key] = validate_option(key, value)
     for key in ("max_tokens", "budget_usd"):
         value = getattr(args, key)
         if value is None:
-            value = data.get(key)
+            limits = [validate_option(key, source[key]) for source in (personal, data) if key in source]
+            value = min(limits, default=None)
         if value is not None:
-            if number(value, key) <= 0 or key == "max_tokens" and type(value) is not int:
-                raise PatchloopError(f"Invalid {key}. Use a positive limit and whole tokens.")
-            result[key] = value
+            result[key] = validate_option(key, value)
     pricing = data.get("pricing", {})
     if not isinstance(pricing, dict):
         raise PatchloopError("pricing must be a table of per-model USD rates.")
@@ -123,9 +142,8 @@ def settings(repo: Path, base: str, args) -> dict:
         for rate in rates.values():
             number(rate, f"pricing.{model}")
     result["pricing"] = pricing
-    auto = data.get("auto_checks", True) if args.auto_checks is None else args.auto_checks
-    if type(auto) is not bool:
-        raise PatchloopError("auto_checks must be a boolean.")
+    auto = data.get("auto_checks", personal.get("auto_checks", True)) if args.auto_checks is None else args.auto_checks
+    validate_option("auto_checks", auto)
     if "checks" in data:
         checks = data["checks"]
         if not isinstance(checks, list) or any(
@@ -139,17 +157,19 @@ def settings(repo: Path, base: str, args) -> dict:
     roles = data.get("roles", {})
     if not isinstance(roles, dict) or roles.keys() - set(ROLES):
         raise PatchloopError("roles must contain only plan, develop and review tables.")
-    light = args.light_model or data.get("light_model", "sol")
-    if light not in ("luna", "sol"):
-        raise PatchloopError("light_model must be sol or luna.")
+    light = args.light_model or data.get("light_model", personal.get("light_model", "sol"))
+    validate_option("light_model", light)
     result["roles"] = {}
     for role in ROLES:
         profile = roles.get(role, {})
         if not isinstance(profile, dict) or profile.keys() - {"agent", "model"}:
             raise PatchloopError(f"roles.{role} must contain only agent and model.")
-        default = data.get("agent", os.environ.get("PATCHLOOP_AGENT", "codex"))
+        fallback = personal.get(role + "_agent", personal.get("agent", os.environ.get("PATCHLOOP_AGENT", "codex")))
+        default = data.get("agent", fallback)
         name = getattr(args, role + "_agent") or args.agent or profile.get("agent", default)
-        model = getattr(args, role + "_model") or args.model or profile.get("model", data.get("model"))
+        # A model chosen for one provider may not exist on another.
+        saved_model = personal.get(role + "_model", personal.get("model")) if name == fallback else None
+        model = getattr(args, role + "_model") or args.model or profile.get("model", data.get("model", saved_model))
         result["roles"][role] = {
             "name": _name(name, role + " agent"),
             "model": _name(model, role + " model") if model is not None else None,
