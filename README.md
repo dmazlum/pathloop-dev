@@ -30,6 +30,37 @@ Use `--json` for one machine-readable response without interactive prompts. Use 
 
 The Python distribution is named `patchloop-dev`. The executable is `patchloop`.
 
+## Find and recover runs
+
+```sh
+patchloop list
+patchloop list --repo . --status blocked --limit 10
+patchloop --json status RUN_ID
+patchloop retry RUN_ID
+patchloop resume RUN_ID --feedback "Use decimal arithmetic to fix the rounding failure"
+```
+
+`list` reads saved runs across repositories, newest checkpoint first. The filters are optional. A linked worktree matches its main repository. The unfiltered list marks damaged databases as `unreadable` and continues. Use `--json` for structured results.
+
+After a step fails, `status` reports the error and failed step even in another terminal. Fix the cause and use `retry` to run that step again. The current error clears on a successful retry.
+
+A `blocked` run reached three development attempts or repeated the same failure. Choose how to continue in the existing worktree with the approved plan and recorded agent calls.
+
+- Use `retry` after a manual fix or environment change. Patchloop checks the current files first, then requests review if checks pass. Leave manual fixes uncommitted.
+- Use `resume --feedback TEXT` to send repair instructions and the previous findings to the developer immediately. While a plan is awaiting approval, the same option still requests a revised plan.
+- Either recovery allows another bounded repair cycle. Use `abort` to stop the run permanently.
+
+## Clean up a run
+
+```sh
+patchloop cleanup RUN_ID
+patchloop cleanup RUN_ID --delete-branch
+```
+
+Publish any GitHub draft **before cleanup**. Publishing needs the worktree. Cleanup removes a clean worktree for a `done` or `aborted` run and keeps its history, patch and local branch. Use `--delete-branch` during cleanup or later to also remove the unchanged local run branch. Remote branches are untouched.
+
+Cleanup refuses changed commits, staged or unstaged changes, untracked files and ignored files. Save your work elsewhere and restore the worktree to its original state before retrying. Cleanup can be repeated. The original outcome remains visible in `status`.
+
 ## Use Patchloop from Codex or Claude Code
 
 Install the bundled skill after installing Patchloop:

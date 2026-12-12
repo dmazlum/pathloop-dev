@@ -42,7 +42,9 @@ class Run(TypedDict, total=False):
     patch: str
     publication: dict
     calls: list[dict]
-    outcome: str
+    outcome: str | None
+    repair_feedback: str
+    cleanup: dict
 
 
 def checked_worktree(state: Run) -> Path:
@@ -115,11 +117,12 @@ def develop(state: Run) -> dict:
         "Follow relevant repo conventions.\n"
         f"Task:\n{state['prompt']}\n"
         f"Plan: {json.dumps(state['plan'], ensure_ascii=False)}\n"
+        f"User guidance for this repair: {state.get('repair_feedback', '')}\n"
         f"Previous check or review feedback: {json.dumps(state.get('feedback', []), ensure_ascii=False)}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
     agent = state["agent"]
-    light = agent["light_model"] == "luna" and not state.get("tries")
+    light = agent["light_model"] == "luna" and not any(call["role"] == "develop" for call in state["calls"])
     result, call = agents.invoke(agent, "develop", prompt, agents.DEVELOP_SCHEMA, _assert_base(state), light=light)
     return {"summary": result["summary"], "tries": state.get("tries", 0) + 1,
             "calls": [*state["calls"], call]}
@@ -268,6 +271,23 @@ def remember(state: Run) -> dict:
     return {"outcome": "done"}
 
 
+def recover(state: Run, guidance: str) -> Run:
+    """Start a fresh repair cycle without replacing the plan, worktree or call log."""
+    _assert_base(state)
+    return {
+        "outcome": None, "tries": 0, "repair_feedback": guidance,
+        "feedback": state.get("feedback", []) if guidance else [],
+        "results": [], "review": {},
+    }
+
+
+def _entry(state: Run) -> str:
+    # Only a blocked run can receive new input after a plan has been approved.
+    if "repair_feedback" in state:
+        return "develop" if state["repair_feedback"] else "check"
+    return "setup"
+
+
 def build(checkpointer):
     graph = StateGraph(Run)
     graph.add_node("setup", setup)
@@ -279,7 +299,7 @@ def build(checkpointer):
     graph.add_node("review", review, destinations=("develop", "deliver", END))
     graph.add_node("deliver", deliver)
     graph.add_node("remember", remember)
-    graph.add_edge(START, "setup")
+    graph.add_conditional_edges(START, _entry, ["setup", "develop", "check"])
     graph.add_edge("setup", "plan")
     graph.add_edge("plan", "approve")
     graph.add_edge("develop", "check")
