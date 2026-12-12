@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Select agents and models per role. Configure check discovery, timeouts, attempts and review part size.
+- Inspect the environment with `doctor`, stream progress with `--live` and track usage with optional token and USD limits.
+- Review large patches in resumable parts and fast-forward the source branch with `apply`.
 - Find saved runs with `list` and inspect persistent step errors with `status`.
 - Recheck or guide another bounded repair on a blocked run.
 - Clean up finished worktrees and optionally remove their local branches.

@@ -173,7 +173,8 @@ def test_codex_roles_use_selected_models():
 def test_codex_adapter_uses_schema_and_read_only_review(tmp_path, monkeypatch):
     usage = {"input_tokens": 42, "output_tokens": 8}
 
-    def fake_execute(argv, cwd, *, prompt, env):
+    def fake_execute(argv, cwd, *, prompt, env, timeout, stream):
+        assert timeout == 900 and stream == "codex"
         assert cwd == tmp_path
         assert prompt == "Review the change"
         assert argv[argv.index("--sandbox") + 1] == "read-only"

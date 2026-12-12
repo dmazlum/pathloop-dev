@@ -125,6 +125,7 @@ def invoke(
     argv = list(agent["command"])
     send_on_stdin = True
     usage = None
+    cost = None
     with tempfile.TemporaryDirectory(prefix="patchloop-agent-") as directory:
         internal = Path(directory)
         if protocol == "codex":
@@ -152,7 +153,8 @@ def invoke(
             argv = [placeholders.get(arg, arg) for arg in argv]
         env = os.environ.copy()
         env.update(PATCHLOOP_ROLE=role, PATCHLOOP_MODEL=model, PATCHLOOP_MODE="write" if write else "read")
-        result = execute(argv, cwd, prompt=prompt if send_on_stdin else None, env=env)
+        result = execute(argv, cwd, prompt=prompt if send_on_stdin else None, env=env,
+                         stream=protocol, timeout=agent.get("timeout", 900))
         if result.returncode:
             detail = result.stderr.strip()[-1000:]
             raise PatchloopError(f"{agent['name']} {role} exited {result.returncode}. {detail}".strip())
@@ -169,10 +171,17 @@ def invoke(
                 response = json.loads(result.stdout)
                 data = response.get("structured_output")
                 usage = response.get("usage")
+                cost = response.get("total_cost_usd")
             else:
                 data = json.loads(result.stdout)
+                if isinstance(data, dict):
+                    usage = data.pop("usage", None)
+                    cost = data.pop("cost_usd", None)
                 if role == "review" and isinstance(data, dict):
                     data = {"memory_notes": [], "memory_workflows": [], **data}
         except (OSError, ValueError, AttributeError) as error:
             raise PatchloopError(f"{agent['name']} did not return valid JSON for {role}.") from error
-    return _validate(data, schema), {"agent": agent["name"], "role": role, "model": model, "usage": usage}
+    call = {"agent": agent["name"], "role": role, "model": model, "usage": usage}
+    if cost is not None:
+        call["cost_usd"] = cost
+    return _validate(data, schema), call
