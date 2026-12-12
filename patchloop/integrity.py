@@ -19,7 +19,8 @@ _JS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
 _JS_TEST = re.compile(r"\b(?:it|test|specify)(?:\.(?:skip|only|todo|concurrent|failing|each))*\s*\(")
 _JS_ASSERT = re.compile(r"\b(?:expect|assert)(?:\.[A-Za-z_]\w*)?\s*\(")
 _JS_SKIP = re.compile(
-    r"\b(?:[fx](?:it|test|describe)|(?:it|test|describe)\s*\.\s*(?:only|skip|todo|failing))\s*\("
+    r"\b(?:[fx](?:it|test|describe)|(?:it|test|describe)(?:\s*\.\s*concurrent)*"
+    r"\s*\.\s*(?:only|skip|todo|failing))(?:\s*\.\s*(?:each|concurrent))*\s*[(`]"
 )
 _JS_TRIVIAL = re.compile(r"\bexpect\(\s*true\s*\)\s*\.\s*(?:toBe|toEqual)\(\s*true\s*\)")
 _PY_SKIP = {
@@ -102,6 +103,9 @@ def findings(repo: Path, base: str, tree: str) -> list[str]:
             continue
         old = _signals(before, git(repo, "show", f"{base}:{before}")) if was_test else Counter()
         new = _signals(after, git(repo, "show", f"{tree}:{after}"))
+        if new is None and PurePosixPath(after).suffix == ".py" and old is not None:
+            issues.append(f"Cannot parse Python test {after!r}. Fix its syntax before review.")
+            continue
         if old is None or new is None:
             continue
         for signal, label in (("cases", "test cases"), ("assertions", "assertions")):

@@ -40,7 +40,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("run_id")
         if name == "resume":
             response = command.add_mutually_exclusive_group(required=True)
-            response.add_argument("--approve", action="store_true")
+            response.add_argument("--approve", metavar="CODE", help="Approve the displayed plan revision.")
             response.add_argument("--answer")
             response.add_argument("--feedback", help="Revise the proposal and ask for plan approval again.")
     publish = subs.add_parser("publish", help="Preview or approve a GitHub draft pull request.")
@@ -144,7 +144,7 @@ def _initialize(home: Path, args) -> workflow.Run:
     return {
         "run_id": run_id, "prompt": prompt, "repo": str(repo), "base": base,
         "worktree": str(home / "runs" / run_id / "worktree"),
-        "branch": f"patchloop/{run_id}", "yes": args.yes, "checks": _checks(repo, base),
+        "branch": f"patchloop-{run_id}", "yes": args.yes, "checks": _checks(repo, base),
         "agent": agent, "memory_repo": str(memory_repo),
         "memory_entries": memory.select(memory.load(memory_repo, initialize=True), prompt),
     }
@@ -163,7 +163,12 @@ def _snapshot(state) -> dict:
         result["worktree"] = worktree
     result["status"] = values.get("outcome", "interrupted" if state.interrupts else "pending")
     if state.interrupts and "outcome" not in values:
-        result["gate"] = state.interrupts[0].value
+        gate = state.interrupts[0]
+        result["gate"] = dict(gate.value)
+        if gate.value["kind"] == "approval":
+            result["gate"]["approval"] = gate.id
+        elif gate.value["kind"] == "retry_check":
+            result["status"] = "incomplete"
     if state.next and "outcome" not in values:
         result["next"] = list(state.next)
     return result
@@ -173,6 +178,8 @@ def _response(args, state):
     if state.values.get("outcome"):
         raise PatchloopError("This run is already finished.")
     if args.command == "retry":
+        if state.interrupts and state.interrupts[0].value["kind"] == "retry_check":
+            return Command(resume={"retry": True})
         if not state.next or state.interrupts:
             raise PatchloopError("This run has no failed step to retry.")
         return None
@@ -180,12 +187,14 @@ def _response(args, state):
         raise PatchloopError("This run is not awaiting a response.")
     kind = state.interrupts[0].value["kind"]
     if kind == "approval" and args.approve:
+        if args.approve != state.interrupts[0].id:
+            raise PatchloopError("Plan approval code does not match. Check status for the current plan.")
         return Command(resume={"approve": True})
     if kind == "approval" and args.feedback and args.feedback.strip():
         return Command(resume={"feedback": args.feedback.strip()})
     if kind == "questions" and args.answer and args.answer.strip():
         return Command(resume={"answer": args.answer})
-    raise PatchloopError("Use --approve or --feedback at plan approval, and --answer for questions.")
+    raise PatchloopError("Use --approve CODE or --feedback for plans, --answer for questions, or retry for incomplete checks.")
 
 
 def _print_status(result: dict, *, stream=sys.stdout) -> None:
@@ -227,6 +236,9 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
             print(f"  - {item}", file=stream)
         for check in gate["checks"]:
             print(f"  Check  {check!r}", file=stream)
+        print(f"  Approval code  {gate['approval']}", file=stream)
+    elif gate.get("kind") == "retry_check":
+        print(f"  Fix the check environment and run patchloop retry {result['run_id']}", file=stream)
     for key in ("worktree", "patch", "summary", "error"):
         if key in result:
             print(f"  {result[key]}", file=stream)
@@ -335,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False))
     else:
         _print_status(result, stream=sys.stderr if result["status"] == "error" else sys.stdout)
-    return int(result["status"] in {"error", "blocked"})
+    return int(result["status"] in {"error", "blocked", "incomplete"})
 
 
 if __name__ == "__main__":
