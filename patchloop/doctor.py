@@ -77,4 +77,5 @@ def diagnose(home: Path, repo: Path, args) -> dict:
             if tool in {"npm", "pnpm", "yarn", "bun"} and argv[1:2] == ["run"]:
                 record("node_modules", "WARN", "Ignored dependencies are unavailable in the isolated check worktree.")
     status = "error" if any(row["status"] == "FAIL" for row in reports) else "ok"
-    return {"status": status, "diagnostics": reports, "checks": checks}
+    return {"status": status, "diagnostics": reports, "checks": checks,
+            "settings": {key: value for key, value in settings.items() if key != "checks"}}
