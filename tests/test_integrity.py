@@ -35,3 +35,22 @@ def test_integrity_reads_staged_tests_and_follows_renames(tmp_path):
     git(tmp_path, "restore", "--source", base, "--staged", "--worktree", "--", py.name, js.name)
     py.rename(tmp_path / "greeting_helpers.py")
     assert any("moved out of a test path" in issue and "test_greeting.py" in issue for issue in check())
+
+
+def test_broken_python_and_chained_skip_are_reported(tmp_path):
+    git(tmp_path, "init")
+    py = tmp_path / "test_math.py"
+    js = tmp_path / "math.test.ts"
+    py.write_text("def test_sum():\n    assert 1 + 2 == 3\n")
+    test = "test.each([[1, 2]])('sum', (a, b) => { expect(sum(a, b)).toBe(3); });\n"
+    js.write_text(test)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "user.name=Tests", "-c", "user.email=test@example.invalid", "commit", "-m", "Base")
+    base = git(tmp_path, "rev-parse", "HEAD").strip()
+    py.write_text("def test_sum(:\n    pass\n")
+    for marker in ("skip", "only", "concurrent.skip"):
+        js.write_text(test.replace("test.each", f"test.{marker}.each"))
+        git(tmp_path, "add", ".")
+        issues = findings(tmp_path, base, git(tmp_path, "write-tree").strip())
+        assert any("Cannot parse" in issue and py.name in issue for issue in issues)
+        assert any("focus marker" in issue and js.name in issue for issue in issues)

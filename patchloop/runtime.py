@@ -44,9 +44,10 @@ def exclusive(path: Path, *, wait: bool = False):
         yield
 
 
-def git(cwd: Path, *args: str, data: str | None = None) -> str:
+def git(cwd: Path, *args: str, data: str | None = None, index: Path | None = None) -> str:
     result = execute(
         ["git", "-c", "core.hooksPath=/dev/null", *args], cwd, prompt=data, timeout=120,
+        env={**os.environ, "GIT_INDEX_FILE": str(index)} if index else None,
     )
     if result.returncode:
         raise PatchloopError(result.stderr.strip() or f"Git failed: {args[0]}")

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict
 
@@ -34,6 +36,8 @@ class Run(TypedDict, total=False):
     results: list[dict]
     review: dict
     reviewed_tree: str
+    reviewed_patch: bytes
+    retry_tree: str | None
     reviewed_commit: str
     patch: str
     publication: dict
@@ -132,6 +136,26 @@ def _rework(state: Run, feedback: list[str], **updates) -> Command:
     return Command(update={**updates, "feedback": feedback}, goto="develop")
 
 
+@contextmanager
+def _check_worktree(path: Path, base: str, tree: str):
+    # Use the staged snapshot, without ignored files or leftovers from earlier attempts.
+    with tempfile.TemporaryDirectory(prefix="patchloop-check-") as directory:
+        checkout = Path(directory).resolve() / "worktree"
+        git(path, "worktree", "add", "--detach", "--no-checkout", str(checkout), base)
+        try:
+            git(checkout, "read-tree", "--reset", "-u", tree)
+            yield checkout
+        finally:
+            git(path, "worktree", "remove", "--force", str(checkout))
+
+
+def retry_check(state: Run) -> Command:
+    interrupt({"kind": "retry_check"})
+    if _stage(_assert_base(state)) != state["retry_tree"]:
+        raise PatchloopError("The worktree changed. Restore the candidate before retrying checks.")
+    return Command(update={"retry_tree": None}, goto="check")
+
+
 def check(state: Run) -> Command:
     path = _assert_base(state)
     tree = _stage(path)
@@ -139,6 +163,14 @@ def check(state: Run) -> Command:
         return _rework(state, issues, results=[
             {"name": "test-integrity", "status": "FAIL", "detail": "\n".join(issues)},
         ])
+    if not state["checks"]:
+        results = [{"status": "SKIPPED", "detail": "No checks configured."}]
+        return Command(update={"results": results, "reviewed_tree": tree}, goto="review")
+    with _check_worktree(path, state["base"], tree) as checkout:
+        return _run_checks(state, checkout, tree)
+
+
+def _run_checks(state: Run, path: Path, tree: str) -> Command:
     results = []
     failures = []
     for argv in state["checks"]:
@@ -146,7 +178,7 @@ def check(state: Run) -> Command:
             result = execute(argv, path)
         except (OSError, subprocess.TimeoutExpired) as error:
             results.append({"command": argv, "status": "INCOMPLETE", "detail": str(error)})
-            return Command(update={"results": results, "outcome": "blocked"}, goto=END)
+            return Command(update={"results": results, "retry_tree": tree}, goto="retry_check")
         status = "PASS" if result.returncode == 0 else "FAIL"
         detail = (result.stdout + result.stderr).strip()[-3000:]
         results.append({"command": argv, "status": status, "detail": detail})
@@ -156,18 +188,34 @@ def check(state: Run) -> Command:
         failures.append("A check changed files in the candidate patch. Fix the check or its generated files.")
     if failures:
         return _rework(state, failures, results=results)
-    if not results:
-        results.append({"status": "SKIPPED", "detail": "No checks configured."})
     return Command(update={"results": results, "reviewed_tree": tree}, goto="review")
+
+
+def _verified_patch(path: Path, base: str, tree: str) -> bytes:
+    # Verify the exact bytes in an independent index before asking for review.
+    with tempfile.TemporaryDirectory(prefix="patchloop-diff-") as directory:
+        patch = Path(directory) / "change.patch"
+        index = Path(directory) / "index"
+        git(path, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+            "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+            f"--output={patch}", base, tree, "--")
+        size = patch.stat().st_size
+        if size > 120_000:
+            raise PatchloopError("The diff exceeds the review limit. Split the task into smaller changes.")
+        git(path, "read-tree", base, index=index)
+        if size:
+            git(path, "apply", "--cached", "--whitespace=nowarn", str(patch), index=index)
+        if git(path, "write-tree", index=index).strip() != tree:
+            raise PatchloopError("The generated patch does not reproduce the checked tree.")
+        return patch.read_bytes()
 
 
 def review(state: Run) -> Command:
     path = _assert_base(state)
     if _stage(path) != state["reviewed_tree"]:
         raise PatchloopError("The worktree changed after checks. Restore the checked tree before retrying.")
-    diff = git(path, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", state["base"], "--")
-    if len(diff) > 120_000:
-        raise PatchloopError("The diff exceeds the review limit. Split the task into smaller changes.")
+    patch = _verified_patch(path, state["base"], state["reviewed_tree"])
+    diff = patch.decode("utf-8", errors="backslashreplace")
     prompt = (
         "Independently review this diff against the approved plan. Report actionable defects. "
         "Do not edit or execute project commands. Approve an empty diff only if the criteria are already met.\n"
@@ -188,7 +236,9 @@ def review(state: Run) -> Command:
     updates = {"review": result, "calls": [*state["calls"], call]}
     if not result["approved"]:
         return _rework(state, result["findings"] or ["Reviewer rejected the patch."], **updates)
-    return Command(update={**updates, "memory_candidates": memory.suggestions(notes, procedures)}, goto="deliver")
+    return Command(update={
+        **updates, "reviewed_patch": patch, "memory_candidates": memory.suggestions(notes, procedures),
+    }, goto="deliver")
 
 
 def deliver(state: Run) -> dict:
@@ -196,6 +246,8 @@ def deliver(state: Run) -> dict:
     tree = state["reviewed_tree"]
     if _stage(path) != tree:
         raise PatchloopError("The worktree changed after review. Restore the reviewed tree before retrying.")
+    if "reviewed_patch" not in state:
+        raise PatchloopError("This older run lacks a verified patch. Start a new run for review.")
     base = state["base"]
     head = git(path, "rev-parse", "HEAD").strip()
     if head != base:
@@ -207,7 +259,7 @@ def deliver(state: Run) -> dict:
         head = git(path, "commit-tree", tree, "-p", base, "-m", f"Patchloop run {state['run_id']}").strip()
         git(path, "update-ref", f"refs/heads/{state['branch']}", head, base)
     patch = path.parent / "change.patch"
-    git(path, "diff", "--no-ext-diff", "--no-textconv", "--binary", f"--output={patch}", base, head, "--")
+    patch.write_bytes(state["reviewed_patch"])
     return {"patch": str(patch), "reviewed_commit": head}
 
 
@@ -222,7 +274,8 @@ def build(checkpointer):
     graph.add_node("plan", plan)
     graph.add_node("approve", approve, destinations=("plan", "develop", END))
     graph.add_node("develop", develop)
-    graph.add_node("check", check, destinations=("develop", "review", END))
+    graph.add_node("check", check, destinations=("develop", "review", "retry_check", END))
+    graph.add_node("retry_check", retry_check, destinations=("check",))
     graph.add_node("review", review, destinations=("develop", "deliver", END))
     graph.add_node("deliver", deliver)
     graph.add_node("remember", remember)

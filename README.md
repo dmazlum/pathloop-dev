@@ -18,11 +18,13 @@ patchloop run --agent codex --light-model luna "Update the CLI help"
 patchloop run --agent claude "Explain invalid options in CLI errors"
 patchloop status RUN_ID
 patchloop resume RUN_ID --feedback "Keep the existing export format"
-patchloop resume RUN_ID --approve
+patchloop resume RUN_ID --approve APPROVAL_CODE
 patchloop resume RUN_ID --answer "Preserve rows with empty fields"
 patchloop retry RUN_ID
 patchloop abort RUN_ID
 ```
+
+For noninteractive approval, use the code shown with the plan (`gate.approval` in JSON). Each new approval request has its own code, even if the plan text repeats. Use `patchloop status RUN_ID` to see the current plan and code. Interactive approval still accepts `y`.
 
 Use `--json` for one machine-readable response without interactive prompts. Use `--prompt-file FILE` or `--prompt-file -` for long instructions. Run data and agent commands are stored locally under `~/.local/state/patchloop`. Set `PATCHLOOP_HOME` to use another directory.
 
@@ -76,7 +78,9 @@ checks = [
 ]
 ```
 
-Each check is a command with a list of arguments. Install any project dependencies needed by those commands. With no commands configured, checks are reported as `SKIPPED`. An unavailable required command is reported as `INCOMPLETE`.
+Each check is a command with a list of arguments. Install any project dependencies needed by those commands. With no commands configured, checks are reported as `SKIPPED`. Checks run together in a temporary detached worktree populated from the staged snapshot. Install tools on `PATH` or use absolute executable paths. Ignored files from the development worktree are unavailable. Changes to the staged snapshot during checks cause a failed attempt.
+
+A missing executable or timeout returns `incomplete` with a nonzero exit code. Fix the environment and run `patchloop retry RUN_ID` to repeat the checks on the same candidate without rerunning development. Use `patchloop abort RUN_ID` to stop instead.
 
 Patchloop also checks the staged change for removed conventional test files, moves out of test paths, and detectable test weakening in Python and JavaScript or TypeScript. The built-in check looks for fewer test cases or assertions, new skip or focus markers, and common always-passing assertions. Findings go back to the development agent before project check commands run. The check uses heuristics and independent review still assesses the actual coverage.
 

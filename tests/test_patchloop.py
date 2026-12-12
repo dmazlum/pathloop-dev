@@ -68,6 +68,7 @@ def test_registered_agent_runs_in_a_separate_worktree(tmp_path, monkeypatch, cap
     )
     for args in [("init",), ("add", "."), ("commit", "-m", "Initial")]:
         subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    git(repo, "branch", "patchloop")
     project.write_text("unsaved user work\n")
     mock = tmp_path / "agent.py"
     mock.write_text(
@@ -121,7 +122,11 @@ print(json.dumps(result))
     assert revised["gate"]["kind"] == "approval"
     assert revised["gate"]["plan"]["steps"] == ["Keep the existing file name"]
     assert [call["role"] for call in revised["calls"]] == ["plan", "plan"]
-    result = call("resume", run_id, "--approve")
+    assert pending["gate"]["approval"] != revised["gate"]["approval"]
+    stale = call("resume", run_id, "--approve", pending["gate"]["approval"], expected=1)
+    assert "approval code" in stale["error"]
+    assert call("status", run_id)["gate"] == revised["gate"]
+    result = call("resume", run_id, "--approve", revised["gate"]["approval"])
     assert result["status"] == "done"
     assert result["results"][0]["status"] == "PASS"
     assert [call["role"] for call in result["calls"]] == ["plan", "plan", "develop", "develop", "review"]
