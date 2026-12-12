@@ -1,0 +1,20 @@
+---
+name: patchloop
+description: Use the Patchloop CLI to develop a requested change in a Git repository, continue a Patchloop run, or preview and publish its reviewed patch. Use when the user explicitly invokes Patchloop or asks to work with a Patchloop run.
+---
+
+# Patchloop
+
+Run the CLI from the target Git checkout. Patchloop owns the worktree, development loop, checks, review, and run state. Use the user's requested backend with `--agent` when specified. Otherwise use the configured default.
+
+## Start or continue
+
+- Start a new request with `patchloop --json run "<development brief>"`. Pass long or multiline briefs verbatim using `--prompt-file`. Include `--repo <path>` if the user names a different checkout. Use `--yes` only if the user has already authorized proceeding without a separate plan review.
+- For an existing run, start with `patchloop --json status <run-id>` and use that same ID to continue. Let each CLI command finish before starting another command for the same run. Read the JSON result even when the exit code is nonzero.
+- When `gate.kind` is `questions`, show the questions and pass the user's answer with `patchloop --json resume <run-id> --answer "<answer>"`. When it is `approval`, show the summary, steps, acceptance criteria, and configured check commands. Pass changes with `patchloop --json resume <run-id> --feedback "<requested changes>"` and present the revised plan. After the user approves the current plan, use `patchloop --json resume <run-id> --approve`.
+- On a failed step, report the error and the run ID. Once the cause is resolved, use `patchloop --json retry <run-id>`; retry operates on the failed step. A `blocked` run exhausted its repair loop or could not execute a required check. Show its feedback or incomplete checks so the user can decide what to change. Use `abort` when the user asks to stop the run.
+- On `done`, report the worktree, patch or reviewed commit, and check results. Preserve the distinction between passed, skipped, and incomplete checks.
+
+## Publish a draft pull request
+
+Use `patchloop --json publish <run-id> --remote <remote> --base <branch>` when the user asks for a GitHub PR. Show the destination, branch, title, and body from the returned draft. After the user approves that preview, repeat the command with `--approve <approval-code>` from the draft. If approval became stale, show the new preview before publishing. Report the resulting PR URL.

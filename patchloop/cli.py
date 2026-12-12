@@ -15,7 +15,7 @@ from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from . import agents, github, memory, workflow
+from . import agents, github, memory, skill, workflow
 from .runtime import PatchloopError, exclusive, git
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -42,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
             response = command.add_mutually_exclusive_group(required=True)
             response.add_argument("--approve", action="store_true")
             response.add_argument("--answer")
+            response.add_argument("--feedback", help="Revise the proposal and ask for plan approval again.")
     publish = subs.add_parser("publish", help="Preview or approve a GitHub draft pull request.")
     publish.add_argument("run_id")
     publish.add_argument("--remote", default="origin")
@@ -63,6 +64,12 @@ def _parser() -> argparse.ArgumentParser:
     remember.add_argument("--kind", choices=memory.KINDS, default="note")
     memory_commands.add_parser("list")
     memory_commands.add_parser("forget").add_argument("id")
+    skills = subs.add_parser("skill", help="Install the Patchloop skill for coding agents.")
+    skill_commands = skills.add_subparsers(dest="operation", required=True)
+    install = skill_commands.add_parser("install", help="Install the bundled skill.")
+    install.add_argument("--agent", choices=[*skill.CLIENT_DIRECTORIES, "both"], default="both")
+    install.add_argument("--scope", choices=["user", "project"], default="user")
+    install.add_argument("--replace", action="store_true", help="Update an existing skill file with different contents.")
     return parser
 
 
@@ -174,12 +181,18 @@ def _response(args, state):
     kind = state.interrupts[0].value["kind"]
     if kind == "approval" and args.approve:
         return Command(resume={"approve": True})
+    if kind == "approval" and args.feedback and args.feedback.strip():
+        return Command(resume={"feedback": args.feedback.strip()})
     if kind == "questions" and args.answer and args.answer.strip():
         return Command(resume={"answer": args.answer})
-    raise PatchloopError("Use --approve for plan approval and --answer for questions.")
+    raise PatchloopError("Use --approve or --feedback at plan approval, and --answer for questions.")
 
 
 def _print_status(result: dict, *, stream=sys.stdout) -> None:
+    if "skills" in result:
+        for entry in result["skills"]:
+            print(f"{entry['agent']}  {entry['status']}  {entry['path']}", file=stream)
+        return
     if "draft" in result:
         draft = result["draft"]
         print(f"Draft PR for {draft['repository']}  {draft['branch']} → {draft['base']}", file=stream)
@@ -276,10 +289,16 @@ def _run(home: Path, args) -> dict:
             _print_status(result, stream=sys.stderr)
             try:
                 if result["gate"]["kind"] == "approval":
-                    text = input("Approve the plan? [y/N] ")
-                    if text.strip().lower() not in {"y", "yes"}:
+                    text = input("Approve, revise, or pause the plan? [y/r/N] ").strip().lower()
+                    if text in {"y", "yes"}:
+                        request = Command(resume={"approve": True})
+                    elif text in {"r", "revise"}:
+                        feedback = input("What should change? ").strip()
+                        if not feedback:
+                            return result
+                        request = Command(resume={"feedback": feedback})
+                    else:
                         return result
-                    request = Command(resume={"approve": True})
                 else:
                     answer = input("Answer (blank to resume later): ").strip()
                     if not answer:
@@ -305,6 +324,9 @@ def main(argv: list[str] | None = None) -> int:
             result = _agent_command(home, args, agent_argv)
         elif args.command == "memory":
             result = _memory_command(args)
+        elif args.command == "skill":
+            root = _repo_root(Path.cwd()) if args.scope == "project" else Path.home()
+            result = {"status": "ok", "skills": skill.install(root, args.agent, replace=args.replace)}
         else:
             result = _run(home, args)
     except (PatchloopError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:

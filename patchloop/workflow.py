@@ -8,7 +8,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import agents, memory
+from . import agents, integrity, memory
 from .runtime import PatchloopError, execute, git
 
 
@@ -26,6 +26,7 @@ class Run(TypedDict, total=False):
     checks: list[list[str]]
     yes: bool
     answers: list[str]
+    plan_feedback: list[str]
     plan: dict
     tries: int
     feedback: list[str]
@@ -76,6 +77,8 @@ def plan(state: Run) -> dict:
         "Ask questions only if a product decision prevents safe implementation.\n"
         f"Task:\n{state['prompt']}\n"
         f"User answers: {json.dumps(state.get('answers', []), ensure_ascii=False)}\n"
+        f"Prior plan: {json.dumps(state.get('plan'), ensure_ascii=False)}\n"
+        f"Plan revision requests: {json.dumps(state.get('plan_feedback', []), ensure_ascii=False)}\n"
         f"Configured checks: {json.dumps(state['checks'])}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
@@ -96,6 +99,8 @@ def approve(state: Run) -> Command:
         response = interrupt({"kind": "approval", "plan": current, "checks": state["checks"]})
         if response.get("abort"):
             return Command(update={"outcome": "aborted"}, goto=END)
+        if feedback := response.get("feedback"):
+            return Command(update={"plan_feedback": [*state.get("plan_feedback", []), feedback]}, goto="plan")
     return Command(goto="develop")
 
 
@@ -130,6 +135,10 @@ def _rework(state: Run, feedback: list[str], **updates) -> Command:
 def check(state: Run) -> Command:
     path = _assert_base(state)
     tree = _stage(path)
+    if issues := integrity.findings(path, state["base"], tree):
+        return _rework(state, issues, results=[
+            {"name": "test-integrity", "status": "FAIL", "detail": "\n".join(issues)},
+        ])
     results = []
     failures = []
     for argv in state["checks"]:

@@ -17,6 +17,7 @@ Run the command from any directory in a Git repo with an initial commit. Patchlo
 patchloop run --agent codex --light-model luna "Update the CLI help"
 patchloop run --agent claude "Explain invalid options in CLI errors"
 patchloop status RUN_ID
+patchloop resume RUN_ID --feedback "Keep the existing export format"
 patchloop resume RUN_ID --approve
 patchloop resume RUN_ID --answer "Preserve rows with empty fields"
 patchloop retry RUN_ID
@@ -26,6 +27,18 @@ patchloop abort RUN_ID
 Use `--json` for one machine-readable response without interactive prompts. Use `--prompt-file FILE` or `--prompt-file -` for long instructions. Run data and agent commands are stored locally under `~/.local/state/patchloop`. Set `PATCHLOOP_HOME` to use another directory.
 
 The Python distribution is named `patchloop-dev`. The executable is `patchloop`.
+
+## Use Patchloop from Codex or Claude Code
+
+Install the bundled skill after installing Patchloop:
+
+```sh
+patchloop skill install
+```
+
+This installs the skill for both clients under your user account. Use `--agent codex` or `--agent claude` to install only one. Use `--scope project` from a Git checkout to install it for that project.
+
+Open a new session in the target checkout. In Codex, enter `$patchloop Add a regression test for CSV export`. In Claude Code, enter `/patchloop Add a regression test for CSV export`. The interaction client and the backend are independent. Request a specific backend in the prompt or use the configured default.
 
 ## Publish a GitHub draft PR
 
@@ -64,6 +77,8 @@ checks = [
 ```
 
 Each check is a command with a list of arguments. Install any project dependencies needed by those commands. With no commands configured, checks are reported as `SKIPPED`. An unavailable required command is reported as `INCOMPLETE`.
+
+Patchloop also checks the staged change for removed conventional test files, moves out of test paths, and detectable test weakening in Python and JavaScript or TypeScript. The built-in check looks for fewer test cases or assertions, new skip or focus markers, and common always-passing assertions. Findings go back to the development agent before project check commands run. The check uses heuristics and independent review still assesses the actual coverage.
 
 ## Repository memory
 

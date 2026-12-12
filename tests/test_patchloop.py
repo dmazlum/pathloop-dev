@@ -61,6 +61,7 @@ def test_registered_agent_runs_in_a_separate_worktree(tmp_path, monkeypatch, cap
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
     project = repo / "example.txt"
     project.write_text("before\n")
+    (repo / "test_example.py").write_text("def test_original():\n    assert 3 > 2\n")
     (repo / "patchloop.toml").write_text(
         f"checks = [[{json.dumps(sys.executable)}, '-c', "
         "\"from pathlib import Path; assert Path('example.txt').read_text().strip() == 'after'\"]]\n"
@@ -79,10 +80,13 @@ if role == "plan":
     assert "Keep the example output stable." in prompt
     if "Change example again" in prompt:
         assert "Verify example output with its configured test." in prompt
-    result = {"summary": "Change example", "steps": ["Edit example"], "criteria": ["Updated"], "questions": []}
+    steps = ["Keep the existing file name"] if "Preserve the file name" in prompt else ["Edit example"]
+    result = {"summary": "Change example", "steps": steps, "criteria": ["Updated"], "questions": []}
 elif role == "develop":
     value = "after" if "failed with exit" in prompt or "Review rejected" in prompt else "first attempt"
     Path("example.txt").write_text(value + "\\n")
+    if os.environ.get("PATCHLOOP_TEST_WEAKEN"):
+        Path("test_example.py").unlink(missing_ok=True)
     result = {"summary": "Changed example"}
 else:
     assert "+after" in prompt
@@ -111,11 +115,17 @@ print(json.dumps(result))
     assert pending["gate"]["kind"] == "approval"
     run_id = pending["run_id"]
     call("agent", "remove", "grok")
+    revised = call("resume", run_id, "--feedback", "Preserve the file name")
+    assert revised["run_id"] == run_id
+    assert revised["worktree"] == pending["worktree"]
+    assert revised["gate"]["kind"] == "approval"
+    assert revised["gate"]["plan"]["steps"] == ["Keep the existing file name"]
+    assert [call["role"] for call in revised["calls"]] == ["plan", "plan"]
     result = call("resume", run_id, "--approve")
     assert result["status"] == "done"
     assert result["results"][0]["status"] == "PASS"
-    assert [call["role"] for call in result["calls"]] == ["plan", "develop", "develop", "review"]
-    assert [call["model"] for call in result["calls"]] == ["example-model"] * 4
+    assert [call["role"] for call in result["calls"]] == ["plan", "plan", "develop", "develop", "review"]
+    assert [call["model"] for call in result["calls"]] == ["example-model"] * 5
     assert project.read_text() == "unsaved user work\n"
     assert (Path(result["worktree"]) / "example.txt").read_text() == "after\n"
     assert "+after" in Path(result["patch"]).read_text()
@@ -134,6 +144,14 @@ print(json.dumps(result))
     blocked = call("run", "Change example again", "--repo", str(repo), "--agent", "grok", "--yes", expected=1)
     assert blocked["status"] == "blocked"
     assert len(call("memory", "--repo", str(repo), "list")["memory"]) == 3
+    monkeypatch.delenv("PATCHLOOP_TEST_REJECT")
+    monkeypatch.setenv("PATCHLOOP_TEST_WEAKEN", "1")
+    weakened = call("run", "Change example again", "--repo", str(repo), "--agent", "grok", "--yes", expected=1)
+    assert weakened["status"] == "blocked"
+    assert [call["role"] for call in weakened["calls"]] == ["plan", "develop", "develop"]
+    assert weakened["results"][0]["name"] == "test-integrity"
+    assert "test_example.py" in weakened["results"][0]["detail"]
+    assert "patch" not in weakened
     call("memory", "--repo", str(repo), "forget", reminder_id)
     assert all(entry["id"] != reminder_id for entry in memory.load(repo))
     _exercise_github_publication(repo, result, tmp_path, monkeypatch, call)
@@ -184,3 +202,26 @@ def test_memory_bounds_keep_manual_entries_and_limit_model_context(tmp_path):
     assert duplicate == manual
     assert memory.suggestions(["x" * (memory.MAX_NOTE_LENGTH + 1)], []) == []
     assert memory.load(tmp_path / "other-repo") == []
+
+
+def test_skill_install_for_both_clients_preserves_local_edits(tmp_path, monkeypatch, capsys):
+    git(tmp_path, "init")
+    monkeypatch.chdir(tmp_path)
+
+    def install(*options, expected=0):
+        assert main(["--json", "skill", "install", "--scope", "project", *options]) == expected
+        return json.loads(capsys.readouterr().out)
+
+    result = install()
+    assert [(entry["agent"], entry["status"]) for entry in result["skills"]] == [
+        ("codex", "installed"), ("claude", "installed"),
+    ]
+    codex = tmp_path / ".agents" / "skills" / "patchloop" / "SKILL.md"
+    claude = tmp_path / ".claude" / "skills" / "patchloop" / "SKILL.md"
+    assert codex.read_bytes() == claude.read_bytes()
+    assert all(entry["status"] == "unchanged" for entry in install()["skills"])
+    claude.write_text("local version")
+    assert install(expected=1)["status"] == "error"
+    assert claude.read_text() == "local version"
+    assert install("--agent", "claude", "--replace")["skills"][0]["status"] == "updated"
+    assert claude.read_bytes() == codex.read_bytes()

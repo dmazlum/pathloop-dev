@@ -25,5 +25,8 @@ patchloop = "patchloop.cli:main"
 [tool.setuptools]
 packages = ["patchloop"]
 
+[tool.setuptools.package-data]
+patchloop = ["skills/patchloop/SKILL.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
