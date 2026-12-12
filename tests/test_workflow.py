@@ -122,3 +122,158 @@ def test_incomplete_check_can_be_aborted(project, tmp_path):
     run = start([str(tmp_path / "missing")], expected=1)
     assert call("abort", run["run_id"])["status"] == "aborted"
     assert call("retry", run["run_id"], expected=1)["status"] == "error"
+
+
+def test_blocked_retry_rechecks_manual_fix_without_replanning(project):
+    _, start, call = project
+    check = "from pathlib import Path; assert Path('result.txt').read_text().strip() == 'fixed'"
+    blocked = start([sys.executable, "-c", check], expected=1)
+    assert blocked["status"] == "blocked"
+    run_id = blocked["run_id"]
+    assert "blocked" in call("resume", run_id, "--approve", "stale", expected=1)["error"]
+    assert "blocked" in call("resume", run_id, "--feedback", "  ", expected=1)["error"]
+    (Path(blocked["worktree"]) / "result.txt").write_text("fixed\n")
+    done = call("retry", run_id)
+    assert done["status"] == "done"
+    assert done["worktree"] == blocked["worktree"]
+    assert done["calls"][:-1] == blocked["calls"]
+    assert done["calls"][-1]["role"] == "review"
+    assert done["results"][0]["status"] == "PASS"
+    assert "fixed" in Path(done["patch"]).read_text()
+
+
+def test_blocked_feedback_starts_bounded_repairs_and_retains_context(project, monkeypatch):
+    _, start, call = project
+    invoke = agents.invoke
+    prompts = []
+
+    def reject(agent, role, prompt, schema, cwd, **kwargs):
+        if role == "develop":
+            prompts.append(prompt)
+        if role == "review" and not any("use decimals" in text for text in prompts):
+            return {"approved": False, "findings": ["rounding"], "memory_notes": [],
+                    "memory_workflows": []}, {"role": role}
+        return invoke(agent, role, prompt, schema, cwd, **kwargs)
+
+    monkeypatch.setattr(agents, "invoke", reject)
+    blocked = start(expected=1)
+    run_id = blocked["run_id"]
+    assert blocked["status"] == "blocked"
+    again = call("retry", run_id, expected=1)
+    assert again["status"] == "blocked"
+    assert len(prompts) == 3
+    done = call("resume", run_id, "--feedback", "use decimals")
+    assert done["status"] == "done"
+    assert done["calls"][:len(again["calls"])] == again["calls"]
+    assert [entry["role"] for entry in done["calls"][-2:]] == ["develop", "review"]
+    assert "use decimals" in prompts[-1] and "rounding" in prompts[-1]
+    assert done["plan"] == blocked["plan"]
+    assert done["worktree"] == blocked["worktree"]
+
+
+def test_persistent_failure_history_and_retry(project, monkeypatch):
+    repo, start, call = project
+    assert call("list")["runs"] == []
+
+    def fail(*args, **kwargs):
+        raise workflow.PatchloopError("Agent failed.\nTry again.")
+
+    with monkeypatch.context() as context:
+        context.setattr(agents, "invoke", fail)
+        failed = start(expected=1)
+    run_id = failed["run_id"]
+    saved = call("status", run_id, expected=1)
+    assert saved["error"] == failed["error"] == "Agent failed.\nTry again."
+    assert saved["next"] == ["plan"]
+    rows = call("list", "--repo", str(repo), "--status", "error")["runs"]
+    assert len(rows) == 1 and rows[0]["error"] == saved["error"]
+    assert rows[0]["run_id"] == run_id
+    assert call("retry", run_id)["status"] == "done"
+    assert "error" not in call("status", run_id)
+    assert not call("list", "--status", "error")["runs"]
+    pending = call("run", "Other change", "--repo", str(repo), "--agent", "mock")
+    assert pending["status"] == "interrupted"
+    assert call("list", "--limit", "1")["runs"][0]["run_id"] == pending["run_id"]
+    assert len(call("list", "--repo", saved["worktree"])["runs"]) == 2
+    assert call("list", "--limit", "0", expected=1)["status"] == "error"
+    broken = Path(saved["worktree"]).parent.parent / ("a" * 32)
+    broken.mkdir()
+    (broken / "state.db").write_bytes(b"malformed database")
+    assert [row["status"] for row in call("list")["runs"]] == ["interrupted", "done", "unreadable"]
+
+
+def test_cleanup_preserves_run_patch_and_branch_until_requested(project):
+    repo, start, call = project
+    run = start()
+    run_id = run["run_id"]
+    branch = run["branch"]
+    patch = Path(run["patch"]).read_bytes()
+    assert call("cleanup", run_id)["cleanup"] == {"worktree_removed": True, "branch_deleted": False}
+    assert not Path(run["worktree"]).exists()
+    assert git(repo, "rev-parse", branch).strip() == run["reviewed_commit"]
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert "worktree" not in call("status", run_id)
+    assert call("list")["runs"][0]["status"] == "done"
+    assert "cleaned" in call("publish", run_id, "--base", "main", expected=1)["error"]
+    result = call("cleanup", run_id, "--delete-branch")
+    assert result["cleanup"]["branch_deleted"]
+    assert call("cleanup", run_id, "--delete-branch") == result
+    assert not git(repo, "branch", "--list", branch)
+    assert Path(run["patch"]).read_bytes() == patch
+    assert call("status", run_id)["cleanup"] == result["cleanup"]
+
+
+def test_cleanup_rejects_unfinished_and_dirty_aborted_worktrees(project):
+    repo, start, call = project
+    blocked = start([sys.executable, "-c", "raise SystemExit(1)"], expected=1)
+    run_id = blocked["run_id"]
+    assert "aborted" in call("cleanup", run_id, expected=1)["error"]
+    assert call("abort", run_id)["status"] == "aborted"
+    assert "changes" in call("cleanup", run_id, "--delete-branch", expected=1)["error"]
+    assert (Path(blocked["worktree"]) / "result.txt").exists()
+    pending = call("run", "Other change", "--repo", str(repo), "--agent", "mock")
+    assert "aborted" in call("cleanup", pending["run_id"], expected=1)["error"]
+    call("abort", pending["run_id"])
+    assert call("cleanup", pending["run_id"], "--delete-branch")["status"] == "cleaned"
+    assert not git(repo, "branch", "--list", pending["branch"])
+
+
+def test_cleanup_preserves_ignored_files_and_new_commits(project):
+    repo, start, call = project
+    run = start()
+    tree = Path(run["worktree"])
+    command = ("cleanup", run["run_id"], "--delete-branch")
+    (repo / ".git" / "info" / "exclude").write_text("local.data\n")
+    ignored = tree / "local.data"
+    ignored.write_text("local work")
+    assert "ignored" in call(*command, expected=1)["error"]
+    assert ignored.read_text() == "local work"
+    ignored.unlink()
+    git(tree, "update-index", "--assume-unchanged", "result.txt")
+    assert "assume-unchanged" in call(*command, expected=1)["error"]
+    git(tree, "update-index", "--no-assume-unchanged", "result.txt")
+    git(tree, "commit", "--allow-empty", "-m", "New commit")
+    assert "HEAD changed" in call(*command, expected=1)["error"]
+    assert tree.exists()
+    assert git(repo, "log", "-1", "--format=%s", run["branch"]).strip() == "New commit"
+
+
+def test_cleanup_branch_guards(project):
+    repo, start, call = project
+    run = start()
+    command = ("cleanup", run["run_id"], "--delete-branch")
+    patch = Path(run["patch"])
+    original = patch.read_bytes()
+    patch.write_text("modified patch")
+    assert "patch" in call(*command, expected=1)["error"]
+    assert Path(run["worktree"]).is_dir()
+    patch.write_bytes(original)
+    call("cleanup", run["run_id"])
+    other = repo.parent / "other"
+    git(repo, "worktree", "add", str(other), run["branch"])
+    assert "another worktree" in call(*command, expected=1)["error"]
+    git(other, "commit", "--allow-empty", "-m", "New work")
+    changed = git(other, "rev-parse", "HEAD")
+    git(repo, "worktree", "remove", str(other))
+    assert call(*command, expected=1)["status"] == "error"
+    assert git(repo, "rev-parse", run["branch"]) == changed

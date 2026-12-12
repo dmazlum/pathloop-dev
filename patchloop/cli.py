@@ -15,10 +15,9 @@ from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from . import agents, github, memory, skill, workflow
+from . import agents, github, memory, runs, skill, workflow
 from .runtime import PatchloopError, exclusive, git
 
-RUN_ID = re.compile(r"[0-9a-f]{32}")
 AGENT_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 
 
@@ -35,6 +34,15 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--light-model", choices=["sol", "luna"], default="sol",
                      help="Opt into Luna for the first Codex development turn.")
     run.add_argument("--yes", action="store_true", help="Approve the development plan and listed checks.")
+    history = subs.add_parser("list", help="List saved runs, newest checkpoint first.")
+    history.add_argument("--repo", type=Path, help="Filter by Git repository.")
+    history.add_argument("--status", choices=[
+        "pending", "interrupted", "incomplete", "error", "blocked", "done", "aborted", "unreadable",
+    ])
+    history.add_argument("--limit", type=int, help="Maximum number of runs to show.")
+    cleanup = subs.add_parser("cleanup", help="Remove a clean worktree from a done or aborted run.")
+    cleanup.add_argument("run_id")
+    cleanup.add_argument("--delete-branch", action="store_true", help="Also delete the unchanged local run branch.")
     for name in ("status", "resume", "retry", "abort"):
         command = subs.add_parser(name)
         command.add_argument("run_id")
@@ -42,7 +50,7 @@ def _parser() -> argparse.ArgumentParser:
             response = command.add_mutually_exclusive_group(required=True)
             response.add_argument("--approve", metavar="CODE", help="Approve the displayed plan revision.")
             response.add_argument("--answer")
-            response.add_argument("--feedback", help="Revise the proposal and ask for plan approval again.")
+            response.add_argument("--feedback", help="Revise a plan or guide another repair of a blocked run.")
     publish = subs.add_parser("publish", help="Preview or approve a GitHub draft pull request.")
     publish.add_argument("run_id")
     publish.add_argument("--remote", default="origin")
@@ -150,31 +158,12 @@ def _initialize(home: Path, args) -> workflow.Run:
     }
 
 
-def _snapshot(state) -> dict:
-    values = state.values
-    result = {key: values[key] for key in (
-        "run_id", "repo", "base", "branch", "plan", "summary", "results", "feedback",
-        "review", "patch", "reviewed_commit", "calls", "publication",
-    ) if key in values}
-    if "agent" in values:
-        result["agent"] = values["agent"]["name"]
-    worktree = values.get("worktree")
-    if worktree and (Path(worktree) / ".git").exists():
-        result["worktree"] = worktree
-    result["status"] = values.get("outcome", "interrupted" if state.interrupts else "pending")
-    if state.interrupts and "outcome" not in values:
-        gate = state.interrupts[0]
-        result["gate"] = dict(gate.value)
-        if gate.value["kind"] == "approval":
-            result["gate"]["approval"] = gate.id
-        elif gate.value["kind"] == "retry_check":
-            result["status"] = "incomplete"
-    if state.next and "outcome" not in values:
-        result["next"] = list(state.next)
-    return result
-
-
 def _response(args, state):
+    if state.values.get("outcome") == "blocked":
+        guidance = (getattr(args, "feedback", None) or "").strip()
+        if args.command != "retry" and not guidance:
+            raise PatchloopError("Use retry or resume --feedback for a blocked run.")
+        return workflow.recover(state.values, guidance)
     if state.values.get("outcome"):
         raise PatchloopError("This run is already finished.")
     if args.command == "retry":
@@ -198,6 +187,14 @@ def _response(args, state):
 
 
 def _print_status(result: dict, *, stream=sys.stdout) -> None:
+    if "runs" in result:
+        for row in result["runs"]:
+            title = row.get("summary") or row.get("error", "")
+            print(f"{row['run_id']}  {row['status']}  {row.get('updated_at', '-')}  "
+                  f"{row.get('repo', '-')}  {title}", file=stream)
+        if not result["runs"]:
+            print("No matching runs.", file=stream)
+        return
     if "skills" in result:
         for entry in result["skills"]:
             print(f"{entry['agent']}  {entry['status']}  {entry['path']}", file=stream)
@@ -225,6 +222,11 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
         print(f"{result['operation']}: {result['agent']}", file=stream)
         return
     print(f"{result.get('run_id', 'patchloop')}  {result['status']}", file=stream)
+    if "cleanup" in result:
+        branch = "deleted" if result["cleanup"]["branch_deleted"] else "kept"
+        print(f"  Worktree removed, local branch {branch}.", file=stream)
+    if result["status"] == "error" and result.get("next"):
+        print(f"  Failed step  {result['next'][0]}", file=stream)
     gate = result.get("gate", {})
     if gate.get("kind") == "questions":
         for question in gate["questions"]:
@@ -250,12 +252,15 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
             print(f"    {check['detail']}", file=stream)
     for feedback in result.get("feedback", []) if result["status"] == "blocked" else ():
         print(f"  {feedback}", file=stream)
+    if result["status"] == "blocked":
+        print(f"  Use patchloop retry {result['run_id']} or patchloop resume {result['run_id']} --feedback TEXT",
+              file=stream)
 
 
 def _run(home: Path, args) -> dict:
     initial = _initialize(home, args) if args.command == "run" else None
     run_id = initial["run_id"] if initial else args.run_id
-    if not RUN_ID.fullmatch(run_id):
+    if not runs.RUN_ID.fullmatch(run_id):
         raise PatchloopError("Invalid run ID.")
     directory = home / "runs" / run_id
     database = directory / "state.db"
@@ -267,10 +272,17 @@ def _run(home: Path, args) -> dict:
         graph = workflow.build(saver)
         state = graph.get_state(config)
         if args.command == "status":
-            return _snapshot(state)
+            return runs.snapshot(state, directory)
+        if args.command == "cleanup":
+            cleanup = runs.cleanup(state.values, directory, delete_branch=args.delete_branch)
+            if cleanup != state.values.get("cleanup"):
+                graph.update_state(config, {"cleanup": cleanup}, as_node="remember")
+            return {"status": "cleaned", "run_id": run_id, "cleanup": cleanup}
         if args.command == "publish":
             if state.values.get("outcome") != "done":
                 raise PatchloopError("Finish the local run before publishing a pull request.")
+            if state.values.get("cleanup"):
+                raise PatchloopError("This run's worktree was cleaned up. Publish before cleanup.")
             path = workflow.checked_worktree(state.values)
             draft = github.preview(state.values, path, args.remote, args.base)
             if not args.approve:
@@ -282,20 +294,24 @@ def _run(home: Path, args) -> dict:
             graph.update_state(config, {"publication": publication}, as_node="remember")
             return {"status": "published", "run_id": run_id, "publication": publication}
         if args.command == "abort":
-            if state.values.get("outcome"):
+            if state.values.get("outcome") not in {None, "blocked"}:
                 raise PatchloopError("This run is already finished.")
-            graph.update_state(config, {"outcome": "aborted"})
-            return _snapshot(graph.get_state(config))
+            graph.update_state(config, {"outcome": "aborted"}, as_node="remember")
+            return runs.snapshot(graph.get_state(config), directory)
         request = initial if initial else _response(args, state)
+        error_path = directory / "last-error.txt"
         while True:
+            error_path.unlink(missing_ok=True)
             try:
                 graph.invoke(request, config, durability="sync")
             except (PatchloopError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                message = str(error) or "Interrupted."
+                error_path.write_text(message)
                 return {
-                    **_snapshot(graph.get_state(config)), "run_id": run_id,
-                    "status": "error", "error": str(error) or "Interrupted.",
+                    **runs.snapshot(graph.get_state(config), directory), "run_id": run_id,
+                    "status": "error", "error": message,
                 }
-            result = _snapshot(graph.get_state(config))
+            result = runs.snapshot(graph.get_state(config), directory)
             if args.json or not sys.stdin.isatty() or result["status"] != "interrupted":
                 return result
             _print_status(result, stream=sys.stderr)
@@ -332,7 +348,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
     home = Path(os.environ.get("PATCHLOOP_HOME", "~/.local/state/patchloop")).expanduser().resolve()
     try:
-        if args.command == "agent":
+        if args.command == "list":
+            if args.limit is not None and args.limit < 1:
+                raise PatchloopError("Use a positive limit.")
+            repo = memory.repository_root(_repo_root(args.repo)) if args.repo else None
+            result = runs.history(home, repo=repo, status=args.status, limit=args.limit)
+        elif args.command == "agent":
             result = _agent_command(home, args, agent_argv)
         elif args.command == "memory":
             result = _memory_command(args)
