@@ -10,7 +10,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import agents, integrity, memory
+from . import agents, integrity, memory, progress, usage
 from .runtime import PatchloopError, execute, git
 
 
@@ -18,10 +18,13 @@ class Run(TypedDict, total=False):
     run_id: str
     prompt: str
     repo: str
+    source_branch: str
     worktree: str
     branch: str
     base: str
     agent: dict
+    role_agents: dict
+    settings: dict
     memory_repo: str
     memory_entries: list[memory.Entry]
     memory_candidates: list[memory.Entry]
@@ -35,6 +38,7 @@ class Run(TypedDict, total=False):
     summary: str
     results: list[dict]
     review: dict
+    review_progress: dict
     reviewed_tree: str
     reviewed_patch: bytes
     retry_tree: str | None
@@ -45,6 +49,16 @@ class Run(TypedDict, total=False):
     outcome: str | None
     repair_feedback: str
     cleanup: dict
+    applied: dict
+
+
+def _invoke(state: Run, role: str, prompt: str, schema: dict, path: Path, *, light: bool = False):
+    usage.check_budget(state)
+    agent = state.get("role_agents", {}).get(role, state["agent"])
+    model = agents.model_for(agent, role, light=light) or "default"
+    progress.step(f"{role} · {agent['name']} · {model}")
+    timeout = state.get("settings", {}).get("agent_timeout", 900)
+    return agents.invoke({**agent, "timeout": timeout}, role, prompt, schema, path, light=light)
 
 
 def checked_worktree(state: Run) -> Path:
@@ -65,6 +79,7 @@ def _assert_base(state: Run) -> Path:
 
 
 def setup(state: Run) -> dict:
+    progress.step(f"Preparing worktree for {state['run_id']}")
     path = Path(state["worktree"])
     if not path.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -88,7 +103,7 @@ def plan(state: Run) -> dict:
         f"Configured checks: {json.dumps(state['checks'])}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
-    result, call = agents.invoke(state["agent"], "plan", prompt, agents.PLAN_SCHEMA, path)
+    result, call = _invoke(state, "plan", prompt, agents.PLAN_SCHEMA, path)
     if git(_assert_base(state), "status", "--porcelain"):
         raise PatchloopError("The planning agent modified the worktree.")
     return {"plan": result, "calls": [*state.get("calls", []), call]}
@@ -121,9 +136,10 @@ def develop(state: Run) -> dict:
         f"Previous check or review feedback: {json.dumps(state.get('feedback', []), ensure_ascii=False)}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
-    agent = state["agent"]
+    agent = state.get("role_agents", {}).get("develop", state["agent"])
+    progress.step(f"Development attempt {state.get('tries', 0) + 1} of {state.get('settings', {}).get('max_attempts', 3)}")
     light = agent["light_model"] == "luna" and not any(call["role"] == "develop" for call in state["calls"])
-    result, call = agents.invoke(agent, "develop", prompt, agents.DEVELOP_SCHEMA, _assert_base(state), light=light)
+    result, call = _invoke(state, "develop", prompt, agents.DEVELOP_SCHEMA, _assert_base(state), light=light)
     return {"summary": result["summary"], "tries": state.get("tries", 0) + 1,
             "calls": [*state["calls"], call]}
 
@@ -134,7 +150,7 @@ def _stage(path: Path) -> str:
 
 
 def _rework(state: Run, feedback: list[str], **updates) -> Command:
-    if state["tries"] >= 3 or feedback == state.get("feedback"):
+    if state["tries"] >= state.get("settings", {}).get("max_attempts", 3) or feedback == state.get("feedback"):
         return Command(update={**updates, "feedback": feedback, "outcome": "blocked"}, goto=END)
     return Command(update={**updates, "feedback": feedback}, goto="develop")
 
@@ -160,6 +176,7 @@ def retry_check(state: Run) -> Command:
 
 
 def check(state: Run) -> Command:
+    progress.step("Checking staged files and test integrity")
     path = _assert_base(state)
     tree = _stage(path)
     if issues := integrity.findings(path, state["base"], tree):
@@ -177,12 +194,14 @@ def _run_checks(state: Run, path: Path, tree: str) -> Command:
     results = []
     failures = []
     for argv in state["checks"]:
+        progress.step(f"Check {argv!r}")
         try:
-            result = execute(argv, path)
+            result = execute(argv, path, timeout=state.get("settings", {}).get("check_timeout", 900), stream="check")
         except (OSError, subprocess.TimeoutExpired) as error:
             results.append({"command": argv, "status": "INCOMPLETE", "detail": str(error)})
             return Command(update={"results": results, "retry_tree": tree}, goto="retry_check")
         status = "PASS" if result.returncode == 0 else "FAIL"
+        progress.step(status)
         detail = (result.stdout + result.stderr).strip()[-3000:]
         results.append({"command": argv, "status": status, "detail": detail})
         if status == "FAIL":
@@ -203,8 +222,6 @@ def _verified_patch(path: Path, base: str, tree: str) -> bytes:
             "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
             f"--output={patch}", base, tree, "--")
         size = patch.stat().st_size
-        if size > 120_000:
-            raise PatchloopError("The diff exceeds the review limit. Split the task into smaller changes.")
         git(path, "read-tree", base, index=index)
         if size:
             git(path, "apply", "--cached", "--whitespace=nowarn", str(patch), index=index)
@@ -213,12 +230,50 @@ def _verified_patch(path: Path, base: str, tree: str) -> bytes:
         return patch.read_bytes()
 
 
+def _boundaries(patch: bytes, limit: int) -> list[int]:
+    """Keep whole files together where possible, then prefer hunks and complete lines."""
+    ends = []
+    start = 0
+    while len(patch) - start > limit:
+        end = start + limit
+        for marker in (b"\ndiff --git ", b"\n@@ ", b"\n"):
+            split = patch.rfind(marker, start, end + 1)
+            if split >= start:
+                end = split + 1
+                break
+        else:
+            while end > start and patch[end] & 0xc0 == 0x80:
+                end -= 1
+            if end == start:
+                end += limit
+        ends.append(end)
+        start = end
+    return [*ends, len(patch)]
+
+
 def review(state: Run) -> Command:
     path = _assert_base(state)
     if _stage(path) != state["reviewed_tree"]:
         raise PatchloopError("The worktree changed after checks. Restore the checked tree before retrying.")
-    patch = _verified_patch(path, state["base"], state["reviewed_tree"])
-    diff = patch.decode("utf-8", errors="backslashreplace")
+    pending = state.get("review_progress", {})
+    if pending:
+        patch = state["reviewed_patch"]
+        ends = pending["ends"]
+    else:
+        patch = _verified_patch(path, state["base"], state["reviewed_tree"])
+        ends = _boundaries(patch, state.get("settings", {}).get("review_chunk_bytes", 120_000))
+    index = pending.get("index", 0)
+    start = ends[index - 1] if index else 0
+    diff = patch[start:ends[index]].decode("utf-8", errors="backslashreplace")
+    context = ""
+    if len(ends) > 1:
+        progress.step(f"Review part {index + 1}/{len(ends)}")
+        context = (f"Part {index + 1} of {len(ends)}, bytes {start} to {ends[index]} of {len(patch)}. "
+                   "Review this portion, including interactions with other files in the worktree. "
+                   "The patch may continue across parts.\n")
+        if start and not diff.startswith("diff --git "):
+            header = patch.rfind(b"\ndiff --git ", 0, start)
+            context += "Continuing " + patch[header + 1:header + 1025].split(b"\n", 1)[0].decode(errors="replace") + "\n"
     prompt = (
         "Independently review this diff against the approved plan. Report actionable defects. "
         "Do not edit or execute project commands. Approve an empty diff only if the criteria are already met.\n"
@@ -232,19 +287,33 @@ def review(state: Run) -> Command:
         f"Checks: {json.dumps(state['results'], ensure_ascii=False)}\n"
         f"Earlier feedback: {json.dumps([text[:500] for text in state.get('feedback', [])[:3]], ensure_ascii=False)}\n"
         f"{memory.context(state.get('memory_entries', []))}"
-        f"Diff:\n{diff}"
+        f"{context}Diff:\n{diff}"
     )
-    result, call = agents.invoke(state["agent"], "review", prompt, agents.REVIEW_SCHEMA, path)
+    result, call = _invoke(state, "review", prompt, agents.REVIEW_SCHEMA, path)
     notes, procedures = result.pop("memory_notes"), result.pop("memory_workflows")
-    updates = {"review": result, "calls": [*state["calls"], call]}
-    if not result["approved"]:
-        return _rework(state, result["findings"] or ["Reviewer rejected the patch."], **updates)
+    notes = [*pending.get("notes", []), *notes][:3]
+    procedures = [*pending.get("procedures", []), *procedures][:3]
+    findings = [*pending.get("findings", []), *result["findings"]]
+    approved = pending.get("approved", True) and result["approved"]
+    updates = {"calls": [*state["calls"], call]}
+    if index + 1 < len(ends):
+        if not pending:
+            updates["reviewed_patch"] = patch
+        updates["review_progress"] = {
+            "index": index + 1, "ends": ends, "notes": notes, "procedures": procedures,
+            "approved": approved, "findings": findings,
+        }
+        return Command(update=updates, goto="review")
+    updates.update(review_progress={}, review={"approved": approved, "findings": findings, "parts": len(ends)})
+    if not approved:
+        return _rework(state, findings or ["Reviewer rejected the patch."], **updates)
     return Command(update={
         **updates, "reviewed_patch": patch, "memory_candidates": memory.suggestions(notes, procedures),
     }, goto="deliver")
 
 
 def deliver(state: Run) -> dict:
+    progress.step("Verifying and committing the reviewed worktree")
     path = checked_worktree(state)
     tree = state["reviewed_tree"]
     if _stage(path) != tree:
@@ -296,7 +365,7 @@ def build(checkpointer):
     graph.add_node("develop", develop)
     graph.add_node("check", check, destinations=("develop", "review", "retry_check", END))
     graph.add_node("retry_check", retry_check, destinations=("check",))
-    graph.add_node("review", review, destinations=("develop", "deliver", END))
+    graph.add_node("review", review, destinations=("develop", "deliver", "review", END))
     graph.add_node("deliver", deliver)
     graph.add_node("remember", remember)
     graph.add_conditional_edges(START, _entry, ["setup", "develop", "check"])

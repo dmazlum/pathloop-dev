@@ -7,8 +7,8 @@ from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from . import workflow
-from .runtime import PatchloopError, git
+from . import agents, usage, workflow
+from .runtime import PatchloopError, check_index_flags, git
 
 RUN_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -17,10 +17,20 @@ def snapshot(state, directory: Path) -> dict:
     values = state.values
     result = {key: values[key] for key in (
         "run_id", "repo", "base", "branch", "plan", "summary", "results", "feedback",
-        "review", "patch", "reviewed_commit", "calls", "publication", "cleanup",
+        "review", "patch", "reviewed_commit", "calls", "publication", "cleanup", "applied",
     ) if key in values}
     if "agent" in values:
         result["agent"] = values["agent"]["name"]
+    settings = values.get("settings", {})
+    result["usage"] = usage.summarize(values.get("calls", []), settings)
+    if "role_agents" in values:
+        result["roles"] = {
+            role: {"agent": profile["name"], "model": agents.model_for(profile, role)}
+            for role, profile in values["role_agents"].items()
+        }
+        result["settings"] = settings
+    if partial := values.get("review_progress"):
+        result["review_progress"] = {"completed": partial["index"], "total": len(partial["ends"])}
     worktree = values.get("worktree")
     if worktree and (Path(worktree) / ".git").exists():
         result["worktree"] = worktree
@@ -67,7 +77,7 @@ def history(home: Path, *, repo: Path | None, status: str | None, limit: int | N
             result = snapshot(state, directory)
             row = {key: result[key] for key in (
                 "run_id", "status", "updated_at", "repo", "branch", "agent", "worktree",
-                "error", "next", "cleanup", "reviewed_commit",
+                "error", "next", "cleanup", "reviewed_commit", "usage", "applied",
             ) if key in result}
             title = result.get("summary") or state.values.get("plan", {}).get("summary") or state.values["prompt"]
             row["summary"] = " ".join(title.split())[:120]
@@ -107,10 +117,7 @@ def cleanup(state: workflow.Run, directory: Path, *, delete_branch: bool) -> dic
             raise PatchloopError("The worktree HEAD changed. Preserve the new commits before cleanup.")
         if git(path, "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"):
             raise PatchloopError("Worktree has changes, untracked or ignored files. Save them before cleanup.")
-        # Git status can hide local edits to assume-unchanged or skip-worktree entries.
-        entries = git(path, "ls-files", "-v", "-z").split("\0")
-        if any(item.startswith("S ") or item[:1].islower() for item in entries):
-            raise PatchloopError("Clear assume-unchanged and skip-worktree flags before cleanup.")
+        check_index_flags(path)
         git(repo, "worktree", "remove", str(path))
     if delete_branch:
         if f"branch {ref}" in git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):

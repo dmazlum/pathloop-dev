@@ -7,6 +7,8 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import progress
+
 
 class PatchloopError(RuntimeError):
     pass
@@ -14,7 +16,7 @@ class PatchloopError(RuntimeError):
 
 def execute(
     argv: list[str], cwd: Path, *, prompt: str | None = None,
-    timeout: int = 900, env: dict[str, str] | None = None,
+    timeout: int = 900, env: dict[str, str] | None = None, stream: str = "",
 ) -> subprocess.CompletedProcess[str]:
     with subprocess.Popen(
         argv, cwd=cwd, stdin=subprocess.PIPE if prompt is not None else subprocess.DEVNULL,
@@ -22,7 +24,7 @@ def execute(
         env=env, start_new_session=True,
     ) as process:
         try:
-            stdout, stderr = process.communicate(prompt, timeout=timeout)
+            stdout, stderr = progress.communicate(process, prompt, timeout, stream)
         except BaseException:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -52,3 +54,10 @@ def git(cwd: Path, *args: str, data: str | None = None, index: Path | None = Non
     if result.returncode:
         raise PatchloopError(result.stderr.strip() or f"Git failed: {args[0]}")
     return result.stdout
+
+
+def check_index_flags(path: Path) -> None:
+    # Git status can hide local edits to assume-unchanged or skip-worktree entries.
+    entries = git(path, "ls-files", "-v", "-z").split("\0")
+    if any(item.startswith("S ") or item[:1].islower() for item in entries):
+        raise PatchloopError("Clear assume-unchanged and skip-worktree flags before changing this worktree.")

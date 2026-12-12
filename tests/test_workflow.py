@@ -103,7 +103,7 @@ def test_retry_incomplete_check_without_repeating_development(project, tmp_path,
     tool.write_text("#!/bin/sh\ntest -f result.txt\n")
     tool.chmod(0o755)
     with monkeypatch.context() as context:
-        def timeout(argv, cwd):
+        def timeout(argv, cwd, **options):
             raise subprocess.TimeoutExpired(argv, 1)
 
         context.setattr(workflow, "execute", timeout)

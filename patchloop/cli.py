@@ -7,7 +7,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import tomllib
 from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -15,7 +14,7 @@ from uuid import uuid4
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from . import agents, github, memory, runs, skill, workflow
+from . import agents, config as project_config, delivery, doctor, github, memory, progress, runs, skill, workflow
 from .runtime import PatchloopError, exclusive, git
 
 AGENT_NAME = re.compile(r"[a-z][a-z0-9_-]{0,39}")
@@ -28,11 +27,12 @@ def _parser() -> argparse.ArgumentParser:
     run = subs.add_parser("run", help="Start a development run.")
     run.add_argument("prompt", nargs="?")
     run.add_argument("--prompt-file", metavar="PATH", help="Read the prompt from PATH or - for stdin.")
-    run.add_argument("--repo", type=Path, default=Path.cwd())
-    run.add_argument("--agent", default=os.environ.get("PATCHLOOP_AGENT", "codex"))
-    run.add_argument("--model", help="Override the model for this run.")
-    run.add_argument("--light-model", choices=["sol", "luna"], default="sol",
-                     help="Opt into Luna for the first Codex development turn.")
+    project_config.options(run)
+    project_config.options(subs.add_parser("doctor", help="Check Git, agent authentication and check tools."))
+    apply = subs.add_parser("apply", help="Fast-forward the original checkout to a reviewed commit.")
+    apply.add_argument("run_id")
+    apply.add_argument("--dry-run", action="store_true", help="Check eligibility without moving the source branch.")
+    run.add_argument("--live", action="store_true", help="Stream steps and tool output to stderr.")
     run.add_argument("--yes", action="store_true", help="Approve the development plan and listed checks.")
     history = subs.add_parser("list", help="List saved runs, newest checkpoint first.")
     history.add_argument("--repo", type=Path, help="Filter by Git repository.")
@@ -46,6 +46,11 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("status", "resume", "retry", "abort"):
         command = subs.add_parser(name)
         command.add_argument("run_id")
+        if name in {"resume", "retry"}:
+            command.add_argument("--live", action="store_true", help="Stream steps and tool output to stderr.")
+        if name == "retry":
+            command.add_argument("--max-tokens", type=int, help="Raise the run's token limit.")
+            command.add_argument("--budget-usd", type=float, help="Raise the run's USD limit.")
         if name == "resume":
             response = command.add_mutually_exclusive_group(required=True)
             response.add_argument("--approve", metavar="CODE", help="Approve the displayed plan revision.")
@@ -104,22 +109,6 @@ def _agent_command(home: Path, args, command: list[str]) -> dict:
     return {"status": "ok", "agent": args.name, "operation": args.operation}
 
 
-def _checks(repo: Path, base: str) -> list[list[str]]:
-    if not git(repo, "ls-tree", base, "--", "patchloop.toml").strip():
-        return []
-    try:
-        commands = tomllib.loads(git(repo, "show", f"{base}:patchloop.toml")).get("checks", [])
-    except ValueError as error:
-        raise PatchloopError(f"Invalid patchloop.toml: {error}") from error
-    if not isinstance(commands, list) or any(
-        not isinstance(command, list) or not command or
-        any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command)
-        for command in commands
-    ):
-        raise PatchloopError("patchloop.toml checks must be a list of nonempty argument lists.")
-    return commands
-
-
 def _repo_root(path: Path) -> Path:
     return Path(git(path.resolve(), "rev-parse", "--show-toplevel").strip())
 
@@ -147,18 +136,33 @@ def _initialize(home: Path, args) -> workflow.Run:
     repo = _repo_root(args.repo)
     base = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
     run_id = uuid4().hex
-    agent = agents.resolve(args.agent, agents.registry(home), args.model, args.light_model)
+    settings = project_config.settings(repo, base, args)
+    profiles = project_config.resolve(settings, agents.registry(home))
+    source_branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
     memory_repo = memory.repository_root(repo)
     return {
         "run_id": run_id, "prompt": prompt, "repo": str(repo), "base": base,
         "worktree": str(home / "runs" / run_id / "worktree"),
-        "branch": f"patchloop-{run_id}", "yes": args.yes, "checks": _checks(repo, base),
-        "agent": agent, "memory_repo": str(memory_repo),
+        "branch": f"patchloop-{run_id}", "yes": args.yes, "checks": settings.pop("checks"),
+        "agent": profiles["develop"], "role_agents": profiles, "settings": settings,
+        "source_branch": source_branch,
+        "memory_repo": str(memory_repo),
         "memory_entries": memory.select(memory.load(memory_repo, initialize=True), prompt),
     }
 
 
 def _response(args, state):
+    if args.command == "retry" and (args.max_tokens is not None or args.budget_usd is not None):
+        if state.values.get("outcome") or state.interrupts or not state.next:
+            raise PatchloopError("Budget increases require a failed step.")
+        settings = dict(state.values.get("settings", {}))
+        for key in ("max_tokens", "budget_usd"):
+            value = getattr(args, key)
+            if value is not None:
+                if project_config.number(value, key) <= settings.get(key, 0):
+                    raise PatchloopError(f"Provide a higher {key} limit.")
+                settings[key] = value
+        return Command(update={"settings": settings})
     if state.values.get("outcome") == "blocked":
         guidance = (getattr(args, "feedback", None) or "").strip()
         if args.command != "retry" and not guidance:
@@ -187,6 +191,12 @@ def _response(args, state):
 
 
 def _print_status(result: dict, *, stream=sys.stdout) -> None:
+    if "diagnostics" in result:
+        for row in result["diagnostics"]:
+            print(f"{row['status']:4}  {row['name']}  {row['detail']}", file=stream)
+        for command in result.get("checks", []):
+            print(f"  Check  {command!r}", file=stream)
+        return
     if "runs" in result:
         for row in result["runs"]:
             title = row.get("summary") or row.get("error", "")
@@ -222,11 +232,27 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
         print(f"{result['operation']}: {result['agent']}", file=stream)
         return
     print(f"{result.get('run_id', 'patchloop')}  {result['status']}", file=stream)
+    if "applied" in result:
+        target = result["applied"]
+        print(f"  {target['repo']}  {target['branch']}  {target['base']} → {target['commit']}", file=stream)
+    if "usage" in result:
+        totals = result["usage"]
+        spend = f"${totals['known_cost_usd']:.6f}"
+        if totals["estimated_calls"]:
+            spend += " (estimated)"
+        if totals["missing_cost_calls"]:
+            spend = f"unknown ({spend} known)" if totals["missing_cost_calls"] < totals["calls"] else "unknown"
+        suffix = " (partial)" if totals["missing_token_calls"] else ""
+        print(f"  Usage  {totals['total_tokens']} tokens{suffix}, cost {spend}", file=stream)
     if "cleanup" in result:
         branch = "deleted" if result["cleanup"]["branch_deleted"] else "kept"
         print(f"  Worktree removed, local branch {branch}.", file=stream)
     if result["status"] == "error" and result.get("next"):
         print(f"  Failed step  {result['next'][0]}", file=stream)
+    if result["status"] == "pending" and result.get("next"):
+        print(f"  Step  {result['next'][0]}", file=stream)
+    if partial := result.get("review_progress"):
+        print(f"  Reviewed {partial['completed']} of {partial['total']} parts", file=stream)
     gate = result.get("gate", {})
     if gate.get("kind") == "questions":
         for question in gate["questions"]:
@@ -244,6 +270,9 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
     for key in ("worktree", "patch", "summary", "error"):
         if key in result:
             print(f"  {result[key]}", file=stream)
+    if "roles" in result:
+        for role, profile in result["roles"].items():
+            print(f"  {role}  {profile['agent']} / {profile['model'] or 'default'}", file=stream)
     if "publication" in result:
         print(f"  {result['publication']['url']}", file=stream)
     for check in result.get("results", []):
@@ -266,13 +295,18 @@ def _run(home: Path, args) -> dict:
     database = directory / "state.db"
     if not initial and not database.is_file():
         raise PatchloopError(f"Unknown run: {run_id}")
-    config = {"configurable": {"thread_id": run_id}}
+    config = {"configurable": {"thread_id": run_id}, "recursion_limit": 100_000}
     lock = nullcontext() if args.command == "status" else exclusive(directory / "run.lock")
     with lock, SqliteSaver.from_conn_string(str(database)) as saver:
         graph = workflow.build(saver)
         state = graph.get_state(config)
         if args.command == "status":
             return runs.snapshot(state, directory)
+        if args.command == "apply":
+            target = delivery.apply(state.values, dry_run=args.dry_run)
+            if not args.dry_run and not state.values.get("applied"):
+                graph.update_state(config, {"applied": target}, as_node="remember")
+            return {"status": "preview" if args.dry_run else "applied", "run_id": run_id, "applied": target}
         if args.command == "cleanup":
             cleanup = runs.cleanup(state.values, directory, delete_branch=args.delete_branch)
             if cleanup != state.values.get("cleanup"):
@@ -348,7 +382,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
     home = Path(os.environ.get("PATCHLOOP_HOME", "~/.local/state/patchloop")).expanduser().resolve()
     try:
-        if args.command == "list":
+        if args.command == "doctor":
+            result = doctor.diagnose(home, _repo_root(args.repo), args)
+        elif args.command == "list":
             if args.limit is not None and args.limit < 1:
                 raise PatchloopError("Use a positive limit.")
             repo = memory.repository_root(_repo_root(args.repo)) if args.repo else None
@@ -361,7 +397,8 @@ def main(argv: list[str] | None = None) -> int:
             root = _repo_root(Path.cwd()) if args.scope == "project" else Path.home()
             result = {"status": "ok", "skills": skill.install(root, args.agent, replace=args.replace)}
         else:
-            result = _run(home, args)
+            with progress.reporting(getattr(args, "live", False), not args.json and sys.stderr.isatty()):
+                result = _run(home, args)
     except (PatchloopError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         result = {"status": "error", "error": str(error)}
     if args.json:
