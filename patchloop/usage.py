@@ -1,10 +1,49 @@
 """Summarize reported usage without treating unknown usage as free."""
 from __future__ import annotations
 
+import json
 import math
+import os
+import tempfile
 from decimal import Decimal
+from pathlib import Path
 
 from .runtime import PatchloopError
+
+
+def recorded_calls(state: dict) -> list[dict]:
+    """Include dispatches that failed or were interrupted before a graph checkpoint."""
+    saved = state.get("calls", [])
+    if not state.get("worktree"):
+        return saved
+    path = Path(state["worktree"]).parent / "dispatch.json"
+    try:
+        pending = json.loads(path.read_text())
+    except FileNotFoundError:
+        return saved
+    except ValueError as error:
+        raise PatchloopError("Unreadable agent dispatch record.") from error
+    return saved + pending["calls"][len(saved) - pending["offset"]:]
+
+
+def reserve(state: dict, call: dict) -> list[dict]:
+    # The CLI holds the run lock. Keep only the tail absent from the synchronous
+    # checkpoint. Once it advances, the saved results supersede these reservations.
+    calls = recorded_calls(state)
+    check_budget({**state, "calls": calls})
+    offset = len(state.get("calls", []))
+    path = Path(state["worktree"]).parent / "dispatch.json"
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump({"offset": offset, "calls": [*calls[offset:], {**call, "unconfirmed": True}]}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return calls
 
 
 def _tokens(data: dict, key: str) -> int | None:
@@ -59,6 +98,14 @@ def summarize(calls: list[dict], settings: dict) -> dict:
         for role in ("plan", "develop", "review")
         if (matching := [call for call in calls if call.get("role") == role])
     }
+    groups = {}
+    for call in calls:
+        key = f"{call.get('role', 'unknown')}:{call.get('round', 'unknown')}"
+        groups.setdefault(key, []).append(call)
+    totals["by_round"] = {key: _totals(group, pricing) for key, group in groups.items()}
+    for key, group in groups.items():
+        if group[0].get("role") == "review" and "part" in group[0]:
+            totals["by_round"][key]["completed_parts"] = sum(not call.get("unconfirmed") for call in group)
     totals.update({key: settings[key] for key in ("max_tokens", "budget_usd") if key in settings})
     return totals
 

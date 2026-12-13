@@ -30,11 +30,22 @@ DEVELOP_SCHEMA = {
     "required": ["summary"],
     "additionalProperties": False,
 }
+FINDING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+        "scope": {"type": "string", "enum": ["defect", "regression", "out_of_scope"]},
+        "message": {"type": "string"},
+    },
+    "required": ["id", "severity", "scope", "message"],
+    "additionalProperties": False,
+}
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
         "approved": {"type": "boolean"},
-        "findings": {"type": "array", "items": {"type": "string"}},
+        "findings": {"type": "array", "items": FINDING_SCHEMA},
         "memory_notes": {"type": "array", "items": {"type": "string"}},
         "memory_workflows": {"type": "array", "items": {"type": "string"}},
     },
@@ -111,8 +122,16 @@ def _validate(data: Any, schema: dict) -> dict:
         value = data[field]
         if type(value) is not types[rule["type"]]:
             raise PatchloopError(f"Wrong JSON type for agent output field {field!r}.")
-        if isinstance(value, list) and any(not isinstance(item, str) for item in value):
-            raise PatchloopError(f"Agent output field {field!r} must contain strings.")
+        if "enum" in rule and value not in rule["enum"]:
+            raise PatchloopError(f"Unknown value for {field!r}.")
+        if schema is FINDING_SCHEMA and not value.strip():
+            raise PatchloopError(f"Empty finding field {field!r}.")
+        if isinstance(value, list):
+            for item in value:
+                if field == "findings" and isinstance(item, dict):
+                    _validate(item, FINDING_SCHEMA)
+                elif not isinstance(item, str) or (field == "findings" and not item.strip()):
+                    raise PatchloopError(f"Invalid item in agent output field {field!r}.")
     return data
 
 
@@ -161,14 +180,20 @@ def invoke(
         try:
             if protocol == "codex":
                 data = json.loads(output_path.read_text())
+                completed = False
                 for line in result.stdout.splitlines():
                     event = json.loads(line)
                     if event.get("type") == "turn.completed":
+                        completed = True
                         usage = event.get("usage")
                     if event.get("type") == "turn.failed":
                         raise PatchloopError(f"{agent['name']} failed the {role} turn.")
+                if not completed:
+                    raise PatchloopError(f"{agent['name']} did not complete the {role} turn.")
             elif protocol == "claude":
                 response = json.loads(result.stdout)
+                if response.get("is_error") or response.get("subtype", "success") != "success":
+                    raise PatchloopError(f"{agent['name']} failed the {role} turn.")
                 data = response.get("structured_output")
                 usage = response.get("usage")
                 cost = response.get("total_cost_usd")

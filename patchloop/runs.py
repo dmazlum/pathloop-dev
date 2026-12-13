@@ -17,12 +17,15 @@ def snapshot(state, directory: Path) -> dict:
     values = state.values
     result = {key: values[key] for key in (
         "run_id", "repo", "base", "branch", "plan", "summary", "results", "feedback",
-        "review", "patch", "reviewed_commit", "calls", "publication", "cleanup", "applied",
+        "review", "patch", "reviewed_commit", "publication", "cleanup", "applied", "stop_reason", "findings",
     ) if key in values}
     if "agent" in values:
         result["agent"] = values["agent"]["name"]
     settings = values.get("settings", {})
-    result["usage"] = usage.summarize(values.get("calls", []), settings)
+    calls = result["calls"] = usage.recorded_calls(values)
+    result["tries"], result["review_rounds"] = workflow.counters(values, calls)
+    result["usage"] = usage.summarize(calls, settings)
+    result["out_of_scope"] = [row for row in values.get("findings", []) if row["scope"] == "out_of_scope"]
     if "role_agents" in values:
         result["roles"] = {
             role: {"agent": profile["name"], "model": agents.model_for(profile, role)}
@@ -30,7 +33,8 @@ def snapshot(state, directory: Path) -> dict:
         }
         result["settings"] = settings
     if partial := values.get("review_progress"):
-        result["review_progress"] = {"completed": partial["index"], "total": len(partial["ends"])}
+        result["review_progress"] = {"completed": partial["index"], "total": len(partial["ends"]),
+                                     "findings": partial["findings"]}
     worktree = values.get("worktree")
     if worktree and (Path(worktree) / ".git").exists():
         result["worktree"] = worktree
@@ -77,7 +81,8 @@ def history(home: Path, *, repo: Path | None, status: str | None, limit: int | N
             result = snapshot(state, directory)
             row = {key: result[key] for key in (
                 "run_id", "status", "updated_at", "repo", "branch", "agent", "worktree",
-                "error", "next", "cleanup", "reviewed_commit", "usage", "applied",
+                "error", "next", "cleanup", "reviewed_commit", "usage", "applied", "stop_reason",
+                "tries", "review_rounds",
             ) if key in result}
             title = result.get("summary") or state.values.get("plan", {}).get("summary") or state.values["prompt"]
             row["summary"] = " ".join(title.split())[:120]
