@@ -41,6 +41,7 @@ def diagnose(home: Path, repo: Path, args) -> dict:
     checks = settings["checks"]
     record("checks", "PASS" if checks else "WARN",
            f"Selected checks ({settings['checks_source']}) = {len(checks)}" if checks else "No checks selected.")
+    checked_node = False
     with tempfile.TemporaryDirectory(prefix="patchloop-doctor-") as temporary:
         cwd = Path(temporary)
         for role, options in settings["roles"].items():
@@ -74,8 +75,17 @@ def diagnose(home: Path, repo: Path, args) -> dict:
                 script = "import importlib.util,sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)"
                 ok = probe([tool, "-I", "-c", script, argv[2]], cwd)
                 record(argv[2], "PASS" if ok else "FAIL", "Module available." if ok else "Missing Python module.")
-            if tool in {"npm", "pnpm", "yarn", "bun"} and argv[1:2] == ["run"]:
-                record("node_modules", "WARN", "Ignored dependencies are unavailable in the isolated check worktree.")
+            if not checked_node and tool in {"npm", "pnpm", "yarn", "bun"} and argv[1:2] == ["run"]:
+                checked_node = True
+                try:
+                    package = config._document(repo, base, "package.json")
+                except PatchloopError:
+                    # Explicit checks can target a package outside the repository root.
+                    package = None
+                if package is None or any(package.get(key) for key in (
+                    "dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "workspaces"
+                )):
+                    record("node_modules", "WARN", "Ignored dependencies are unavailable in the isolated check worktree.")
     status = "error" if any(row["status"] == "FAIL" for row in reports) else "ok"
     return {"status": status, "diagnostics": reports, "checks": checks,
             "settings": {key: value for key, value in settings.items() if key != "checks"}}

@@ -57,7 +57,7 @@ flowchart LR
     C --> D[Checks]
     D -->|Pass or skipped| E[Review]
     D -->|Failure| C
-    E -->|Findings| C
+    E -->|Blocking defects within limits| C
     E -->|Approved| F[Ready to try]
 ```
 
@@ -69,8 +69,8 @@ patchloop run --agent codex --review-agent claude --live \
 ```
 
 - **Isolated work.** Development starts from your current commit in a separate Git worktree. Checks run on a fresh copy of the proposed change.
-- **Bounded repairs.** By default the developer gets up to three attempts. Repeated feedback can stop the loop sooner. You can step in and continue from the same run.
-- **Independent review.** Large changes are reviewed in parts. Every part must pass. If no project checks are selected, the result shows `SKIPPED`.
+- **Bounded repairs.** Each run defaults to three development attempts and three [review rounds](docs/guide.md#review-rounds-and-findings). Retries and feedback preserve both counters. Unresolved blockers can stop repairs early.
+- **Independent review.** All parts of a change count as one round. Each must pass. Follow-up reviews check prior blockers and new regressions. If no project checks are selected, the result shows `SKIPPED`.
 - **Resumable runs.** Plans, agent calls, check results and review progress are saved locally. Use `patchloop list` to find a run after closing your terminal.
 
 ## Choose what happens next
@@ -96,6 +96,7 @@ Patchloop can discover checks for Python, Node.js, Go and Rust. Commit a `patchl
 ```toml
 checks = [["python", "-m", "pytest", "-q"]]
 max_attempts = 4
+max_review_rounds = 3
 
 [roles.review]
 agent = "claude"

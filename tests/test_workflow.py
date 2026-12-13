@@ -150,6 +150,8 @@ def test_blocked_feedback_starts_bounded_repairs_and_retains_context(project, mo
     def reject(agent, role, prompt, schema, cwd, **kwargs):
         if role == "develop":
             prompts.append(prompt)
+            if "use decimals" in prompt:
+                (cwd / "precision.txt").write_text("decimal")
         if role == "review" and not any("use decimals" in text for text in prompts):
             return {"approved": False, "findings": ["rounding"], "memory_notes": [],
                     "memory_workflows": []}, {"role": role}
@@ -161,9 +163,11 @@ def test_blocked_feedback_starts_bounded_repairs_and_retains_context(project, mo
     assert blocked["status"] == "blocked"
     again = call("retry", run_id, expected=1)
     assert again["status"] == "blocked"
-    assert len(prompts) == 3
+    assert len(prompts) == 2
+    assert again["calls"] == blocked["calls"]
     done = call("resume", run_id, "--feedback", "use decimals")
     assert done["status"] == "done"
+    assert done["tries"] == len(prompts) == 3
     assert done["calls"][:len(again["calls"])] == again["calls"]
     assert [entry["role"] for entry in done["calls"][-2:]] == ["develop", "review"]
     assert "use decimals" in prompts[-1] and "rounding" in prompts[-1]

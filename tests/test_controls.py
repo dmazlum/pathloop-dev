@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import shutil
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from patchloop import agents, doctor, usage, workflow
-from patchloop.cli import main
+from patchloop.cli import _print_status, main
 from patchloop.runtime import PatchloopError, git
 
 
@@ -148,6 +149,20 @@ def test_discovery_and_doctor_use_committed_files(project):
     assert len(call("list")["runs"]) == 3
 
 
+@pytest.mark.parametrize("extra, warnings", [
+    ({}, 0), ({"devDependencies": {}}, 0), ({"devDependencies": {"eslint": "9"}}, 1),
+    ({"dependencies": {"lib": "1"}}, 1), ({"workspaces": ["packages/*"]}, 1),
+])
+def test_doctor_node_warning_uses_committed_dependencies_once(project, monkeypatch, extra, warnings):
+    repo, commit, call = project
+    monkeypatch.setattr(doctor.shutil, "which", lambda tool: sys.executable)
+    package = {"scripts": {"test": "node --test", "build": "node build.js"}, **extra}
+    commit("", **{"package.json": json.dumps(package)})
+    (repo / "package.json").write_text("{}" if warnings else '{"devDependencies":{"local":"1"}}')
+    reports = call("doctor")["diagnostics"]
+    assert sum(row["name"] == "node_modules" for row in reports) == warnings
+
+
 def test_doctor_login_probe_is_deduplicated_and_private(project, monkeypatch):
     _, commit, call = project
     commit("checks=[]")
@@ -167,7 +182,8 @@ def test_doctor_login_probe_is_deduplicated_and_private(project, monkeypatch):
 
 def test_validation_before_worktree(project):
     repo, commit, call = project
-    for value in ("max_attempts=0", "max_attempts=true", "review_chunk_bytes=0", "budget_usd=nan",
+    for value in ("max_attempts=0", "max_attempts=true", "max_review_rounds=0", "max_review_rounds=true",
+                  "review_chunk_bytes=0", "budget_usd=nan",
                   "[roles.wrong]", "[roles.review]\ncommand='something'", "checks=['bad']", "agent_timeout=-2"):
         commit(value)
         assert call("run", "change", code=1)["status"] == "error"
@@ -194,14 +210,22 @@ def test_large_patch_resumes_at_exact_part_and_keeps_every_byte(project, monkeyp
         return invoke(agent, role, prompt, schema, cwd, **kwargs)
 
     monkeypatch.setattr(agents, "invoke", large)
-    failed = call("run", "large patch", "--yes", code=1)
+    failed = call("run", "large patch", "--yes", "--max-review-rounds", "1", code=1)
     assert failed["review_progress"]["completed"] == 1
+    assert failed["review_rounds"] == 1 and "reviewed_commit" not in failed
     assert failed["next"] == ["review"]
     done = call("retry", failed["run_id"])
     assert done["review"]["parts"] == len(reviewed) > 2
     assert all(0 < len(part) <= 120000 for part in reviewed)
     assert b"".join(reviewed) == Path(done["patch"]).read_bytes()
-    assert done["usage"]["calls"] == len(reviewed) + 2
+    assert done["review_rounds"] == 1
+    assert done["usage"]["calls"] == len(reviewed) + 3  # plan, develop and the failed dispatch
+    group = done["usage"]["by_round"]["review:1"]
+    assert group["calls"] == len(reviewed) + 1
+    assert group["completed_parts"] == len(reviewed)
+    assert group["total_tokens"] == len(reviewed) * 120
+    assert group["missing_token_calls"] == 1 and group["cost_usd"] is None
+    assert [c["part"] for c in done["calls"] if c["role"] == "review"] == [1, 2, *range(2, len(reviewed) + 1)]
 
 
 def test_one_rejected_part_blocks_delivery(project, monkeypatch):
@@ -227,6 +251,250 @@ def test_one_rejected_part_blocks_delivery(project, monkeypatch):
     assert blocked["feedback"] == ["part two"]
     assert "reviewed_commit" not in blocked
     assert call("apply", blocked["run_id"], code=1)["status"] == "error"
+
+
+def test_retry_does_not_replenish_exhausted_development_attempts(project):
+    _, commit, call = project
+    commit(f'checks = [[{json.dumps(sys.executable)}, "-c", "raise SystemExit(1)"]]')
+    blocked = call("run", "fix", "--yes", "--max-attempts", "1", code=1)
+    assert blocked["status"] == "blocked"
+    assert sum(c["role"] == "develop" for c in blocked["calls"]) == 1
+    again = call("retry", blocked["run_id"], code=1)
+    assert again["status"] == "blocked"
+    assert again["calls"] == blocked["calls"]
+
+
+def _issue(key, message, severity="high", scope="defect"):
+    return {"id": key, "message": message, "severity": severity, "scope": scope}
+
+
+def _script(monkeypatch, reviews):
+    prompts = {"develop": [], "review": []}
+    invoke = agents.invoke
+
+    def scripted(agent, role, prompt, schema, cwd, **kwargs):
+        if role == "plan":
+            return invoke(agent, role, prompt, schema, cwd, **kwargs)
+        prompts[role].append(prompt)
+        turn = len(prompts[role])
+        if role == "develop":
+            (cwd / "stable.txt").write_text("unchanged payload\n" * 100)
+            (cwd / "edit.txt").write_text(f"version {turn}\n")
+            result = {"summary": "Updated"}
+        else:
+            approved, items = reviews[turn - 1]
+            result = {"approved": approved, "findings": items, "memory_notes": [], "memory_workflows": []}
+        return agents._validate(result, schema), {"role": role, "usage": {"input_tokens": 100, "output_tokens": 5}}
+
+    monkeypatch.setattr(agents, "invoke", scripted)
+    return prompts
+
+
+def test_three_attempts_survive_retry_resume_and_changed_project_defaults(project, monkeypatch):
+    _, commit, call = project
+    commit("max_attempts=3\nmax_review_rounds=5")
+    prompts = _script(monkeypatch, [(False, [_issue(str(i), f"issue {i}")]) for i in range(3)])
+    stopped = call("run", "fix", "--yes", code=1)
+    assert stopped["status"] == "blocked" and stopped["tries"] == 3
+    assert "attempt limit" in stopped["stop_reason"]
+    run_id = stopped["run_id"]
+    commit("max_attempts=9")
+    restarted = subprocess.run(
+        [sys.executable, "-m", "patchloop.cli", "--json", "resume", run_id, "--feedback", "try again"],
+        cwd=Path(__file__).resolve().parents[1], text=True, capture_output=True,
+    )
+    assert restarted.returncode == 1 and json.loads(restarted.stdout)["calls"] == stopped["calls"]
+    for command in [("retry", run_id), ("resume", run_id, "--feedback", "try again"), ("retry", run_id)]:
+        again = call(*command, code=1)
+        assert again["status"] == "blocked" and again["calls"] == stopped["calls"]
+        assert again["feedback"] == ["issue 2"]
+    assert len(prompts["develop"]) == 3
+    assert call("status", run_id, code=1)["tries"] == 3
+
+
+def test_legacy_counters_include_calls_before_reset():
+    calls = [{"role": role} for role in ("plan", "develop", "review", "review", "develop", "develop", "review")]
+    assert workflow.counters({"tries": 1}, calls) == (3, 2)
+
+
+@pytest.mark.parametrize("protocol", ["codex", "claude"])
+def test_provider_failure_cannot_approve_valid_looking_output(tmp_path, monkeypatch, protocol):
+    output = {"approved": True, "findings": [], "memory_notes": [], "memory_workflows": []}
+
+    def failure(argv, cwd, **kwargs):
+        if protocol == "codex":
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(output))
+            response = {"type": "turn.started"}
+        else:
+            response = {"is_error": True, "structured_output": output}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(response), "")
+
+    monkeypatch.setattr(agents, "execute", failure)
+    agent = {**agents.BUILTINS[protocol], "name": protocol, "light_model": "sol"}
+    with pytest.raises(PatchloopError, match="review"):
+        agents.invoke(agent, "review", "inspect", agents.REVIEW_SCHEMA, tmp_path)
+
+
+def test_failed_development_dispatches_consume_attempts(project, monkeypatch):
+    _, commit, call = project
+    commit("max_attempts=3")
+    invoke = agents.invoke
+    attempted = []
+
+    def fail(agent, role, *args, **kwargs):
+        if role == "develop":
+            attempted.append(role)
+            raise PatchloopError("developer crashed")
+        return invoke(agent, role, *args, **kwargs)
+
+    monkeypatch.setattr(agents, "invoke", fail)
+    failed = call("run", "fix", "--yes", code=1)
+    for count in (2, 3):
+        failed = call("retry", failed["run_id"], code=1)
+        assert failed["tries"] == count and failed["status"] == "error"
+    stopped = call("retry", failed["run_id"], code=1)
+    assert stopped["status"] == "blocked" and len(attempted) == stopped["tries"] == 3
+    assert stopped["usage"]["missing_cost_calls"] >= 3
+    assert "reviewed_commit" not in stopped
+
+
+def test_independent_review_limit_stops_before_unreviewable_repair(project, monkeypatch):
+    _, commit, call = project
+    commit("max_review_rounds=1\nmax_attempts=8")
+    prompts = _script(monkeypatch, [(False, ["legacy blocker"])])
+    stopped = call("run", "fix", "--yes", code=1)
+    assert "Review round limit" in stopped["stop_reason"]
+    assert stopped["review_rounds"] == stopped["tries"] == 1
+    stream = io.StringIO()
+    _print_status(stopped, stream=stream)
+    assert all(text in stream.getvalue() for text in [
+        "review:1  1 calls, 1 completed parts, 105 tokens", "Review round limit", "legacy blocker", "cost unknown",
+    ])
+    for command in [("retry", stopped["run_id"]), ("resume", stopped["run_id"], "--feedback", "help")]:
+        again = call(*command, code=1)
+        assert again["feedback"] == ["legacy blocker"] and again["calls"] == stopped["calls"]
+    assert len(prompts["develop"]) == len(prompts["review"]) == 1
+
+
+@pytest.mark.parametrize("first,second", [
+    (_issue("money.precision", "Truncates cents"), _issue("money.precision", "Rounding loses the fraction")),
+    ("Parser drops empty CSV fields", "Empty CSV fields still dropped by parser"),
+])
+def test_reworded_blockers_stop_early_despite_advice(project, monkeypatch, first, second):
+    _, commit, call = project
+    commit()
+    tip = _issue("style", "Rename local variable", "low", "out_of_scope")
+    prompts = _script(monkeypatch, [(False, [first]), (False, [second, tip])])
+    blocked = call("run", "fix", "--yes", code=1)
+    assert "No progress" in blocked["stop_reason"]
+    assert blocked["tries"] == blocked["review_rounds"] == 2
+    assert [row["status"] for row in blocked["findings"]] == ["open", "new"]
+    assert blocked["out_of_scope"][0]["id"] == "style"
+    assert "Rename local" not in str(blocked["feedback"])
+    assert blocked["findings"][0]["id"] in prompts["review"][1]
+
+
+def test_delta_review_and_new_low_suggestions_do_not_extend_run(project, monkeypatch):
+    repo, commit, call = project
+    commit(f'checks=[[{json.dumps(sys.executable)}, "-c", "print(chr(90)*3000)"]]')
+    first = _issue("first", "Minor cleanup", "low")
+    second = _issue("second", "Add CLI feature", "low", "out_of_scope")
+    prompts = _script(monkeypatch, [(False, [first, _issue("round", "Invalid rounding")]), (True, [second])])
+    done = call("run", "fix", "--yes")
+    assert done["status"] == "done" and done["tries"] == done["review_rounds"] == 2
+    assert done["out_of_scope"][0]["id"] == "second"
+    assert "Minor cleanup" not in prompts["develop"][1]
+    full, delta = prompts["review"]
+    assert "unchanged payload" in full and "unchanged payload" not in delta
+    assert "-version 1" in delta and "+version 2" in delta
+    assert "Z" * 100 not in full + delta
+    assert done["usage"]["by_round"]["review:2"]["total_tokens"] == 105
+    assert "unchanged payload" in Path(done["patch"]).read_text()
+    git(repo, "apply", "--cached", done["patch"])
+    assert git(repo, "write-tree") == git(repo, "rev-parse", done["reviewed_commit"] + "^{tree}")
+
+
+def test_new_critical_regression_and_reopened_blocker_override_approval(project, monkeypatch):
+    _, commit, call = project
+    commit()
+    old = _issue("parser", "Parser crashes")
+    regression = _issue("writer", "Writer loses data", "critical", "regression")
+    prompts = _script(monkeypatch, [(False, [old]), (True, [regression]), (True, [old])])
+    blocked = call("run", "fix", "--yes", code=1)
+    assert "Writer loses data" in prompts["develop"][2]
+    assert "regressions" in prompts["review"][1]
+    assert [row["status"] for row in blocked["findings"]] == ["reopened", "resolved"]
+    assert blocked["review"]["approved"] is False and "reviewed_commit" not in blocked
+
+
+@pytest.mark.parametrize("items", [[], [_issue("style", "Small nit", "low")]])
+def test_withheld_approval_without_blockers_never_delivers_or_repairs(project, monkeypatch, items):
+    _, commit, call = project
+    commit()
+    prompts = _script(monkeypatch, [(False, items)])
+    blocked = call("run", "fix", "--yes", code=1)
+    assert blocked["status"] == "blocked" and "reviewed_commit" not in blocked
+    assert len(prompts["develop"]) == 1
+
+
+def test_incomplete_part_preserves_prior_blockers_and_retries_full_delta(project, monkeypatch):
+    _, commit, call = project
+    commit()
+    old = _issue("precision", "Truncates cents")
+    prompts = _script(monkeypatch, [(False, [old]), (False, []), (True, [])])
+    blocked = call("run", "fix", "--yes", code=1)
+    assert blocked["feedback"] == ["Truncates cents"]
+    assert not blocked["review"]["approved"]
+    done = call("retry", blocked["run_id"])
+    assert done["review_rounds"] == 3 and done["tries"] == 2
+    assert done["findings"][0]["status"] == "resolved"
+    assert prompts["review"][1].split("Diff:\n")[1] == prompts["review"][2].split("Diff:\n")[1]
+
+
+def test_failed_first_part_retries_same_round_without_approval(project, monkeypatch):
+    _, commit, call = project
+    commit("max_review_rounds=1")
+    invoke = agents.invoke
+    responses = iter([_issue("bad", "unknown severity", "urgent"), _issue("ok", "Small nit", "low")])
+
+    def invalid(agent, role, *args, **kwargs):
+        if role == "review":
+            data = {"approved": True, "findings": [next(responses)], "memory_notes": [], "memory_workflows": []}
+            return agents._validate(data, agents.REVIEW_SCHEMA), {"role": role}
+        return invoke(agent, role, *args, **kwargs)
+
+    monkeypatch.setattr(agents, "invoke", invalid)
+    failed = call("run", "fix", "--yes", code=1)
+    assert failed["status"] == "error" and failed["review_rounds"] == 1
+    assert "reviewed_commit" not in failed and "severity" in failed["error"]
+    done = call("retry", failed["run_id"])
+    assert done["status"] == "done" and done["review_rounds"] == 1
+    assert done["usage"]["by_round"]["review:1"]["calls"] == 2
+    assert done["usage"]["by_round"]["review:1"]["completed_parts"] == 1
+
+
+def test_multipart_duplicate_and_late_regression_override_approval(project, monkeypatch):
+    _, commit, call = project
+    commit("max_review_rounds=1\nreview_chunk_bytes=1024")
+    invoke = agents.invoke
+    parts = []
+
+    def reviewer(agent, role, prompt, schema, cwd, **kwargs):
+        if role == "develop":
+            (cwd / "large.txt").write_text("line\n" * 500)
+        if role == "review":
+            parts.append(prompt)
+            item = (_issue("parse", "Style", "low") if len(parts) == 1 else
+                    _issue("parse", "Parser drops records", "critical", "regression"))
+            return {"approved": True, "findings": [item], "memory_notes": [], "memory_workflows": []}, {"role": role}
+        return invoke(agent, role, prompt, schema, cwd, **kwargs)
+
+    monkeypatch.setattr(agents, "invoke", reviewer)
+    blocked = call("run", "fix", "--yes", code=1)
+    assert blocked["review"]["parts"] == len(parts) > 2
+    assert blocked["review_rounds"] == blocked["tries"] == 1
+    assert blocked["feedback"] == ["Parser drops records"] and len(blocked["findings"]) == 1
+    assert not blocked["review"]["approved"] and "reviewed_commit" not in blocked
 
 
 def test_apply_preview_fast_forward_and_idempotency(project):

@@ -85,11 +85,11 @@ patchloop resume RUN_ID --feedback "Use decimal arithmetic to fix the rounding f
 
 After a step fails, `status` reports the error and failed step even in another terminal. Fix the cause and use `retry` to run that step again. The current error clears on a successful retry.
 
-A `blocked` run reached the configured attempt limit (three by default) or repeated the same failure. Choose how to continue in the existing worktree with the approved plan and recorded agent calls.
+For a `blocked` run, inspect `stop_reason`, `feedback` and `findings`. The approved plan, worktree and both counters survive retries, feedback and restarts. Changing the project settings or personal defaults affects future runs only.
 
-- Use `retry` after a manual fix or environment change. Patchloop checks the current files first, then requests review if checks pass. Leave manual fixes uncommitted.
-- Use `resume --feedback TEXT` to send repair instructions and the previous findings to the developer immediately. While a plan is awaiting approval, the same option still requests a revised plan.
-- Either recovery allows another bounded repair cycle. Use `abort` to stop the run permanently.
+- With review rounds left, leave a manual fix uncommitted and use `retry`. Patchloop checks the files before review. An unchanged rejected candidate with open blockers stops without another review. You can use a manual fix after the last development attempt.
+- With both allowances left, `resume --feedback TEXT` sends instructions and outstanding blockers to the developer. While a plan awaits approval the same option requests a revised plan.
+- When review rounds run out, no further development or review can start. Preserve any needed work before using `abort`. A new run has its own limits.
 
 ## Apply a reviewed change locally
 
@@ -143,7 +143,7 @@ Patchloop reads `patchloop.toml` and detects checks at the starting commit. It s
 
 ```sh
 patchloop run --plan-agent codex --develop-agent codex --review-agent claude \
-  --review-model sonnet --max-attempts 4 "Fix rounding in totals"
+  --review-model sonnet --max-attempts 4 --max-review-rounds 3 "Fix rounding in totals"
 ```
 
 For each agent and model, a role flag takes precedence over a global flag, followed by the role setting and then the project default. Agent names resolve to built-ins or locally registered commands. Without a project default, Patchloop uses `PATCHLOOP_AGENT` or Codex. An explicit model overrides the Codex light model.
@@ -152,6 +152,7 @@ For each agent and model, a role flag takes precedence over a global flag, follo
 agent = "codex"
 light_model = "luna"
 max_attempts = 4
+max_review_rounds = 3
 review_chunk_bytes = 80000
 agent_timeout = 900
 check_timeout = 600
@@ -169,11 +170,39 @@ agent = "claude"
 model = "sonnet"
 ```
 
-`--max-attempts` accepts 1–100 development turns including the first. Repeated identical findings can stop repairs sooner. Each agent or check command has its own timeout in seconds, configurable with `--agent-timeout` and `--check-timeout` (1–86400, default 900). Use `--review-chunk-bytes` to set the review part size (1024–120000, default 120000). Patchloop verifies the entire patch against the checked tree, prefers file and hunk boundaries, and saves each part's review. Every part must pass before delivery. A failed reviewer call can be retried from the unfinished part.
+Each agent or check command has its own timeout in seconds, configurable with `--agent-timeout` and `--check-timeout` (1–86400, default 900).
+
+## Review rounds and findings
+
+| Setting | Default | What consumes it |
+| --- | --- | --- |
+| `max_attempts` or `--max-attempts` | 3 (1–100) | Each developer dispatch, including the first and failed attempts |
+| `max_review_rounds` or `--max-review-rounds` | 3 (1–100) | One review of a checked candidate, across all parts |
+| `review_chunk_bytes` or `--review-chunk-bytes` | 120000 (1024–120000) | Maximum diff bytes per part |
+
+For example, reviewing four parts with one failed call and a successful retry takes five reviewer calls, four completed parts and one round. A failed call leaves its part unfinished. `retry` resumes that part on the same checked tree. Earlier checkpoints without round labels use consecutive reviewer calls as an approximation, so adjacent manual reviews may be indistinguishable.
+
+The first review covers the entire verified patch. Later reviews cover every change since the last completed review, including manual edits. Reviewers check outstanding issues in the current worktree and look for regressions anywhere in the changes. They receive check summaries and short issue history. Patchloop verifies that the full delivery patch reproduces the checked Git tree and checks that the worktree still matches before committing.
+
+A custom reviewer can return the following JSON.
+
+```json
+{
+  "approved": false,
+  "findings": [
+    {"id": "csv.reader.empty-field", "severity": "high", "scope": "defect", "message": "reader.py drops empty CSV fields, shifting later columns."}
+  ]
+}
+```
+
+- Reuse a stable `id` based on the file, symbol and root cause even when wording or line numbers change. Repeat unresolved blockers using that ID. A complete round marks omitted IDs `resolved`. Other states are `new`, `open` and `reopened`. Duplicate IDs within a round retain the highest severity.
+- Use `defect` for concrete errors, `regression` for problems introduced by repairs and `out_of_scope` for unrelated suggestions. The latter also appear separately in `out_of_scope`. The fixed blocking threshold is `high`. Both `critical` and `high` override approval regardless of scope. Approve when only `medium` or `low` suggestions remain. Those suggestions alone never trigger automatic development.
+- Legacy string findings count as high severity even with a positive vote. Patchloop derives IDs from normalized words and matches similar phrasing heuristically. Use structured IDs to avoid ambiguous matches.
+- Delivery requires every part to approve and no remaining blockers. A rejection without a blocking explanation stops for inspection. Invalid output, an interrupted reviewer or a missing part cannot approve the candidate. If all previous blockers remain, automatic repair stops even when the reviewer adds more suggestions. Repeated check failures can also stop repairs early.
 
 ## Track usage and budgets
 
-`status` shows reported tokens and cost. JSON includes `usage.by_role`, missing counts and the known portion of the cost. A provider's reported USD cost takes precedence. Custom commands can add `usage` with `input_tokens` and `output_tokens`, plus an optional top-level `cost_usd`, to their response. For estimates, supply your own input and output prices per million tokens for each model. The rates below are illustrative.
+`status` shows reported tokens and cost. JSON includes `tries`, `review_rounds`, `usage.by_role` and `usage.by_round`. Keys such as `develop:2` and `review:1` use independent role counters. Each group shows calls, token totals, missing counts and known cost. Review groups also show `completed_parts`. A missing cost makes `cost_usd` null. The run records each dispatch before invoking the agent. If interrupted before the checkpoint, that reservation counts as an `unconfirmed` call with unknown usage even if the provider never received it. A provider's reported USD cost takes precedence. Custom commands can add `usage` with `input_tokens` and `output_tokens`, plus an optional top-level `cost_usd`, to their response. For estimates, supply your own input and output prices per million tokens for each model. The rates below are illustrative.
 
 ```toml
 max_tokens = 100000
@@ -196,7 +225,7 @@ checks = [
 ]
 ```
 
-If `checks` is absent, Patchloop looks for root-level Node scripts (lint, test and build), pytest and Ruff configuration or Python tests, Cargo projects and Go modules. It selects npm, pnpm, Yarn or Bun by lockfile. Use `doctor` to preview the commands. Disable discovery with `--no-auto-checks` or `auto_checks = false`. An explicit list always wins, including `checks = []` to skip project commands.
+If `checks` is absent, Patchloop looks for root-level Node scripts (lint, test and build), pytest and Ruff configuration or Python tests, Cargo projects and Go modules. It selects npm, pnpm, Yarn or Bun by lockfile. Use `doctor` to preview the commands. For Node scripts it warns once about missing ignored dependencies when the committed manifest declares dependencies or workspaces, or the manifest is unavailable. Disable discovery with `--no-auto-checks` or `auto_checks = false`. An explicit list always wins, including `checks = []` to skip project commands.
 
 Each check is a command with a list of arguments. With no selected commands, checks are reported as `SKIPPED`. Checks run together in a temporary detached worktree populated from the staged snapshot. Install tools on `PATH` or use absolute executable paths. Ignored files from the development worktree are unavailable. Changes to the staged snapshot during checks cause a failed attempt.
 
@@ -208,7 +237,7 @@ Patchloop also checks the staged change for removed conventional test files, mov
 
 Patchloop creates `.patchloop/memory/` in the main checkout and keeps the notes in an ignored `notes.json` file. Linked worktrees use the same notes. Separate repositories have separate memory.
 
-Each run uses up to six entries as context for planning, development, and review. Task-word matches are preferred, with room for reminders and a recent workflow. After successful delivery, the reviewer can record up to three brief English observations or verified recurring procedures for future runs. Entries hold at most 180 characters, repeated observations refresh the existing entry, and the store holds up to 48 entries. When space runs out, the least recently observed automatic entry makes room. Manually added entries are kept until you remove them.
+Each run uses up to six entries as context for planning, development and the initial review. Task-word matches are preferred, with room for reminders and a recent workflow. After successful delivery, the reviewer can record up to three brief English observations or verified recurring procedures for future runs. Entries hold at most 180 characters, repeated observations refresh the existing entry, and the store holds up to 48 entries. When space runs out, the least recently observed automatic entry makes room. Manually added entries are kept until you remove them.
 
 ```sh
 patchloop memory add --kind reminder "Keep the billing fixture offline."

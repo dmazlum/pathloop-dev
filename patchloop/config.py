@@ -16,6 +16,7 @@ from .runtime import PatchloopError, git
 ROLES = ("plan", "develop", "review")
 LIMITS = {
     "max_attempts": (3, 1, 100),
+    "max_review_rounds": (3, 1, 100),
     "review_chunk_bytes": (120_000, 1024, 120_000),
     "check_timeout": (900, 1, 86400),
     "agent_timeout": (900, 1, 86400),

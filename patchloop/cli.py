@@ -246,6 +246,7 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
     if "applied" in result:
         target = result["applied"]
         print(f"  {target['repo']}  {target['branch']}  {target['base']} → {target['commit']}", file=stream)
+    settings = result.get("settings", {})
     if "usage" in result:
         totals = result["usage"]
         spend = f"${totals['known_cost_usd']:.6f}"
@@ -254,7 +255,23 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
         if totals["missing_cost_calls"]:
             spend = f"unknown ({spend} known)" if totals["missing_cost_calls"] < totals["calls"] else "unknown"
         suffix = " (partial)" if totals["missing_token_calls"] else ""
-        print(f"  Usage  {totals['total_tokens']} tokens{suffix}, cost {spend}", file=stream)
+        print(f"  Usage  {totals['calls']} calls, {totals['total_tokens']} tokens{suffix}, cost {spend}", file=stream)
+        for key, group in totals["by_round"].items():
+            suffix = " (partial)" if group["missing_token_calls"] else ""
+            parts = f", {group['completed_parts']} completed parts" if "completed_parts" in group else ""
+            print(f"    {key}  {group['calls']} calls{parts}, {group['total_tokens']} tokens{suffix}", file=stream)
+        print(f"  Development attempts {result['tries']}/{settings.get('max_attempts', 3)}, "
+              f"review rounds {result['review_rounds']}/{settings.get('max_review_rounds', 3)}", file=stream)
+    if reason := result.get("stop_reason"):
+        print(f"  {reason}", file=stream)
+    issues = result.get("findings", [])
+    for row in issues:
+        if row["scope"] != "out_of_scope":
+            print(f"  {row['status']} {row['severity']} {row['scope']} [{row['id']}] {row['message']}", file=stream)
+    if suggestions := result.get("out_of_scope"):
+        print("  Out of scope", file=stream)
+        for row in suggestions:
+            print(f"    {row['status']} {row['severity']} [{row['id']}] {row['message']}", file=stream)
     if "cleanup" in result:
         branch = "deleted" if result["cleanup"]["branch_deleted"] else "kept"
         print(f"  Worktree removed, local branch {branch}.", file=stream)
@@ -264,6 +281,8 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
         print(f"  Step  {result['next'][0]}", file=stream)
     if partial := result.get("review_progress"):
         print(f"  Reviewed {partial['completed']} of {partial['total']} parts", file=stream)
+        for item in partial["findings"]:
+            print(f"    {item}", file=stream)
     gate = result.get("gate", {})
     if gate.get("kind") == "questions":
         for question in gate["questions"]:
@@ -291,10 +310,12 @@ def _print_status(result: dict, *, stream=sys.stdout) -> None:
         if check["status"] == "INCOMPLETE":
             print(f"    {check['detail']}", file=stream)
     for feedback in result.get("feedback", []) if result["status"] == "blocked" else ():
-        print(f"  {feedback}", file=stream)
-    if result["status"] == "blocked":
-        print(f"  Use patchloop retry {result['run_id']} or patchloop resume {result['run_id']} --feedback TEXT",
-              file=stream)
+        if not any(row["message"] == feedback for row in issues):
+            print(f"  {feedback}", file=stream)
+    if result["status"] == "blocked" and result["review_rounds"] < settings.get("max_review_rounds", 3):
+        print(f"  After a manual fix use patchloop retry {result['run_id']}", file=stream)
+        if result["tries"] < settings.get("max_attempts", 3):
+            print(f"  Or use patchloop resume {result['run_id']} --feedback TEXT", file=stream)
 
 
 def _run(home: Path, args) -> dict:

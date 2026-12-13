@@ -10,7 +10,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import agents, integrity, memory, progress, usage
+from . import agents, findings, integrity, memory, progress, usage
 from .runtime import PatchloopError, execute, git
 
 
@@ -38,6 +38,10 @@ class Run(TypedDict, total=False):
     summary: str
     results: list[dict]
     review: dict
+    review_rounds: int
+    last_review_tree: str
+    findings: list[dict]
+    stop_reason: str | None
     review_progress: dict
     reviewed_tree: str
     reviewed_patch: bytes
@@ -52,13 +56,46 @@ class Run(TypedDict, total=False):
     applied: dict
 
 
-def _invoke(state: Run, role: str, prompt: str, schema: dict, path: Path, *, light: bool = False):
-    usage.check_budget(state)
+def counters(state: Run, calls: list[dict]) -> tuple[int, int]:
+    attempts = max(state.get("tries", 0), sum(call["role"] == "develop" for call in calls))
+    # Older checkpoints did not label parts. Consecutive reviewer calls are
+    # one round unless explicit round metadata is available.
+    rounds = state.get("review_rounds", 0)
+    if "review_rounds" not in state:
+        rounds = sum(call["role"] == "review" and not call.get("round") and
+                     (not i or calls[i - 1]["role"] != "review") for i, call in enumerate(calls))
+    for call in calls:
+        if call["role"] == "review":
+            rounds = max(rounds, call.get("round", 0))
+    return attempts, rounds
+
+
+def _limit(state: Run, *, developing: bool) -> str | None:
+    attempts, rounds = counters(state, usage.recorded_calls(state))
+    settings = state.get("settings", {})
+    if rounds >= settings.get("max_review_rounds", 3):
+        return "Review round limit reached."
+    if developing and attempts >= settings.get("max_attempts", 3):
+        return "Development attempt limit reached."
+    return None
+
+
+def _blocked(reason: str, **updates) -> Command:
+    return Command(update={**updates, "stop_reason": reason, "outcome": "blocked"}, goto=END)
+
+
+def _invoke(state: Run, role: str, prompt: str, schema: dict, path: Path, *,
+            number: int, part: int | None = None, light: bool = False):
     agent = state.get("role_agents", {}).get(role, state["agent"])
     model = agents.model_for(agent, role, light=light) or "default"
     progress.step(f"{role} · {agent['name']} · {model}")
     timeout = state.get("settings", {}).get("agent_timeout", 900)
-    return agents.invoke({**agent, "timeout": timeout}, role, prompt, schema, path, light=light)
+    metadata = {"role": role, "round": number, "model": model, "agent": agent["name"]}
+    if part is not None:
+        metadata["part"] = part
+    calls = usage.reserve(state, metadata)
+    result, call = agents.invoke({**agent, "timeout": timeout}, role, prompt, schema, path, light=light)
+    return result, [*calls, {**metadata, **call}]
 
 
 def checked_worktree(state: Run) -> Path:
@@ -103,10 +140,11 @@ def plan(state: Run) -> dict:
         f"Configured checks: {json.dumps(state['checks'])}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
-    result, call = _invoke(state, "plan", prompt, agents.PLAN_SCHEMA, path)
+    number = 1 + sum(call["role"] == "plan" for call in usage.recorded_calls(state))
+    result, calls = _invoke(state, "plan", prompt, agents.PLAN_SCHEMA, path, number=number)
     if git(_assert_base(state), "status", "--porcelain"):
         raise PatchloopError("The planning agent modified the worktree.")
-    return {"plan": result, "calls": [*state.get("calls", []), call]}
+    return {"plan": result, "calls": calls}
 
 
 def approve(state: Run) -> Command:
@@ -125,7 +163,13 @@ def approve(state: Run) -> Command:
     return Command(goto="develop")
 
 
-def develop(state: Run) -> dict:
+def develop(state: Run) -> Command:
+    if reason := _limit(state, developing=True):
+        return _blocked(reason)
+    attempts, _ = counters(state, usage.recorded_calls(state))
+    blockers = findings.blockers(state.get("findings", []))
+    feedback = [f"[{key}] {message[:500]}" for key, message in blockers.items()]
+    feedback += [text[-1000:] for text in state.get("feedback", [])[:8] if text not in blockers.values()]
     prompt = (
         f"Implement the approved change. Work only in the current worktree. "
         "Do not commit, change branches, push, or publish. Leave changes in the worktree. "
@@ -133,15 +177,15 @@ def develop(state: Run) -> dict:
         f"Task:\n{state['prompt']}\n"
         f"Plan: {json.dumps(state['plan'], ensure_ascii=False)}\n"
         f"User guidance for this repair: {state.get('repair_feedback', '')}\n"
-        f"Previous check or review feedback: {json.dumps(state.get('feedback', []), ensure_ascii=False)}"
+        f"Previous check or review feedback: {json.dumps(feedback, ensure_ascii=False)}"
         f"{memory.context(state.get('memory_entries', []))}"
     )
     agent = state.get("role_agents", {}).get("develop", state["agent"])
-    progress.step(f"Development attempt {state.get('tries', 0) + 1} of {state.get('settings', {}).get('max_attempts', 3)}")
-    light = agent["light_model"] == "luna" and not any(call["role"] == "develop" for call in state["calls"])
-    result, call = _invoke(state, "develop", prompt, agents.DEVELOP_SCHEMA, _assert_base(state), light=light)
-    return {"summary": result["summary"], "tries": state.get("tries", 0) + 1,
-            "calls": [*state["calls"], call]}
+    progress.step(f"Development attempt {attempts + 1} of {state.get('settings', {}).get('max_attempts', 3)}")
+    light = agent["light_model"] == "luna" and not attempts
+    result, calls = _invoke(state, "develop", prompt, agents.DEVELOP_SCHEMA, _assert_base(state),
+                            number=attempts + 1, light=light)
+    return Command(update={"summary": result["summary"], "tries": attempts + 1, "calls": calls}, goto="check")
 
 
 def _stage(path: Path) -> str:
@@ -150,8 +194,10 @@ def _stage(path: Path) -> str:
 
 
 def _rework(state: Run, feedback: list[str], **updates) -> Command:
-    if state["tries"] >= state.get("settings", {}).get("max_attempts", 3) or feedback == state.get("feedback"):
-        return Command(update={**updates, "feedback": feedback, "outcome": "blocked"}, goto=END)
+    if reason := _limit({**state, **updates}, developing=True):
+        return _blocked(reason, feedback=feedback, **updates)
+    if "review" not in updates and feedback == state.get("feedback"):
+        return _blocked("Checks repeated the same failure.", feedback=feedback, **updates)
     return Command(update={**updates, "feedback": feedback}, goto="develop")
 
 
@@ -251,18 +297,8 @@ def _boundaries(patch: bytes, limit: int) -> list[int]:
     return [*ends, len(patch)]
 
 
-def review(state: Run) -> Command:
-    path = _assert_base(state)
-    if _stage(path) != state["reviewed_tree"]:
-        raise PatchloopError("The worktree changed after checks. Restore the checked tree before retrying.")
-    pending = state.get("review_progress", {})
-    if pending:
-        patch = state["reviewed_patch"]
-        ends = pending["ends"]
-    else:
-        patch = _verified_patch(path, state["base"], state["reviewed_tree"])
-        ends = _boundaries(patch, state.get("settings", {}).get("review_chunk_bytes", 120_000))
-    index = pending.get("index", 0)
+def _review_prompt(state: Run, patch: bytes, ends: list[int], index: int) -> str:
+    previous = state.get("last_review_tree")
     start = ends[index - 1] if index else 0
     diff = patch[start:ends[index]].decode("utf-8", errors="backslashreplace")
     context = ""
@@ -274,41 +310,93 @@ def review(state: Run) -> Command:
         if start and not diff.startswith("diff --git "):
             header = patch.rfind(b"\ndiff --git ", 0, start)
             context += "Continuing " + patch[header + 1:header + 1025].split(b"\n", 1)[0].decode(errors="replace") + "\n"
-    prompt = (
-        "Independently review this diff against the approved plan. Report actionable defects. "
-        "Do not edit or execute project commands. Approve an empty diff only if the criteria are already met.\n"
-        "If approved, suggest durable repository facts in memory_notes and verified recurring procedures "
-        "in memory_workflows. Return at most three suggestions total, each a standalone English sentence "
-        "of at most 180 characters. Use evidence from this repository or the successful checks. "
-        "Skip generic advice, duplicates, secrets, personal data, raw logs, and details specific to this run. "
-        "Use empty arrays when there is nothing worth recording. Use earlier feedback only to identify "
-        "durable lessons from corrected problems.\n"
+    focus = (
+        "Review the full candidate against the approved plan. Approve an empty diff only if criteria are met."
+        if not previous else
+        "This diff contains only changes since the last completed review. Verify prior blockers in the "
+        "current worktree and inspect all changes for regressions, including new critical defects. "
+        "Report every unresolved blocker again using its original ID. Omit resolved issues. "
+        "Put unrelated suggestions in out_of_scope. Avoid widening the task."
+    )
+    checks = [{"command": " ".join(row.get("command", []))[:160], "status": row["status"]}
+              for row in state["results"]]
+    return (
+        f"{focus}\nDo not edit or execute project commands. Use stable IDs based on file, symbol and root "
+        "cause, independent of wording and line numbers. Include location and evidence in the message. "
+        "Only concrete high or critical defects and regressions block. Approve if only medium or low "
+        "suggestions remain. Reject an incomplete review.\n"
+        "If approved, suggest up to three durable repository facts in memory_notes or verified procedures "
+        "in memory_workflows as English sentences under 180 characters. Exclude secrets, logs and run "
+        "details. Otherwise use empty arrays.\n"
         f"Plan: {json.dumps(state['plan'], ensure_ascii=False)}\n"
-        f"Checks: {json.dumps(state['results'], ensure_ascii=False)}\n"
-        f"Earlier feedback: {json.dumps([text[:500] for text in state.get('feedback', [])[:3]], ensure_ascii=False)}\n"
-        f"{memory.context(state.get('memory_entries', []))}"
+        f"Checks: {json.dumps(checks, ensure_ascii=False)}\n"
+        f"Prior issues: {json.dumps(findings.context(state.get('findings', [])), ensure_ascii=False)}\n"
+        f"{memory.context(state.get('memory_entries', [])) if not previous else ''}"
         f"{context}Diff:\n{diff}"
     )
-    result, call = _invoke(state, "review", prompt, agents.REVIEW_SCHEMA, path)
+
+
+def review(state: Run) -> Command:
+    path = _assert_base(state)
+    if _stage(path) != state["reviewed_tree"]:
+        raise PatchloopError("The worktree changed after checks. Restore the checked tree before retrying.")
+    pending = state.get("review_progress", {})
+    # Only completed part checkpoints advance this cursor. Retrying a failed
+    # dispatch stays on the same checked tree, round and part.
+    _, rounds = counters(state, state.get("calls", []))
+    number = rounds if pending else rounds + 1
+    if number > state.get("settings", {}).get("max_review_rounds", 3):
+        return _blocked("Review round limit reached.")
+    previous = state.get("last_review_tree")
+    if pending:
+        patch = pending["diff"] if "diff" in pending else state["reviewed_patch"]
+        ends = pending["ends"]
+    else:
+        if previous == state["reviewed_tree"]:
+            return _blocked("No change since the rejected review.", feedback=state["review"]["findings"])
+        patch = _verified_patch(path, previous or state["base"], state["reviewed_tree"])
+        ends = _boundaries(patch, state.get("settings", {}).get("review_chunk_bytes", 120_000))
+    progress.step(f"Review round {number}")
+    index = pending.get("index", 0)
+    prompt = _review_prompt(state, patch, ends, index)
+    result, calls = _invoke(state, "review", prompt, agents.REVIEW_SCHEMA, path,
+                            number=number, part=index + 1)
     notes, procedures = result.pop("memory_notes"), result.pop("memory_workflows")
     notes = [*pending.get("notes", []), *notes][:3]
     procedures = [*pending.get("procedures", []), *procedures][:3]
-    findings = [*pending.get("findings", []), *result["findings"]]
+    items = [*pending.get("findings", []), *result["findings"]]
     approved = pending.get("approved", True) and result["approved"]
-    updates = {"calls": [*state["calls"], call]}
+    # A veto with no blocking defect cannot be repaired automatically. In
+    # particular, don't use that part as the baseline for a future delta.
+    complete = pending.get("complete", True) and (result["approved"] or any(
+        isinstance(item, str) or item["severity"] in findings.BLOCKING for item in result["findings"]
+    ))
+    updates = {"calls": calls, "review_rounds": number}
     if index + 1 < len(ends):
-        if not pending:
-            updates["reviewed_patch"] = patch
         updates["review_progress"] = {
-            "index": index + 1, "ends": ends, "notes": notes, "procedures": procedures,
-            "approved": approved, "findings": findings,
+            "index": index + 1, "ends": ends, "diff": patch, "notes": notes, "procedures": procedures,
+            "approved": approved, "complete": complete, "findings": items,
         }
         return Command(update=updates, goto="review")
-    updates.update(review_progress={}, review={"approved": approved, "findings": findings, "parts": len(ends)})
-    if not approved:
-        return _rework(state, findings or ["Reviewer rejected the patch."], **updates)
+    prior = state.get("findings", [])
+    rows = findings.reconcile(prior, items, number, complete=complete)
+    open_issues = findings.blockers(rows)
+    feedback = list(open_issues.values())
+    updates.update(review_progress={}, findings=rows,
+                   review={"approved": approved and not open_issues, "findings": feedback,
+                           "round": number, "parts": len(ends)})
+    if not complete or (not approved and not open_issues):
+        return _blocked("Reviewer withheld approval without actionable blockers.", feedback=feedback, **updates)
+    updates["last_review_tree"] = state["reviewed_tree"]
+    if open_issues:
+        before = findings.blockers(prior)
+        if before and before.keys() <= open_issues.keys():
+            return _blocked("No progress on previous blockers.", feedback=feedback, **updates)
+        return _rework(state, feedback, **updates)
+    # Delivery always receives a verified base-to-final patch, never just the repair delta.
+    full = _verified_patch(path, state["base"], state["reviewed_tree"]) if previous else patch
     return Command(update={
-        **updates, "reviewed_patch": patch, "memory_candidates": memory.suggestions(notes, procedures),
+        **updates, "feedback": [], "reviewed_patch": full, "memory_candidates": memory.suggestions(notes, procedures),
     }, goto="deliver")
 
 
@@ -318,6 +406,8 @@ def deliver(state: Run) -> dict:
     tree = state["reviewed_tree"]
     if _stage(path) != tree:
         raise PatchloopError("The worktree changed after review. Restore the reviewed tree before retrying.")
+    if not state.get("review", {}).get("approved") or state.get("review_progress"):
+        raise PatchloopError("Delivery requires a complete approved review.")
     if "reviewed_patch" not in state:
         raise PatchloopError("This older run lacks a verified patch. Start a new run for review.")
     base = state["base"]
@@ -341,17 +431,21 @@ def remember(state: Run) -> dict:
 
 
 def recover(state: Run, guidance: str) -> Run:
-    """Start a fresh repair cycle without replacing the plan, worktree or call log."""
+    """Recheck manual fixes or use guidance within the original run limits."""
     _assert_base(state)
+    if reason := _limit(state, developing=bool(guidance)):
+        return {"stop_reason": reason}
     return {
-        "outcome": None, "tries": 0, "repair_feedback": guidance,
+        "outcome": None, "stop_reason": None, "repair_feedback": guidance,
         "feedback": state.get("feedback", []) if guidance else [],
-        "results": [], "review": {},
+        "results": [],
     }
 
 
 def _entry(state: Run) -> str:
     # Only a blocked run can receive new input after a plan has been approved.
+    if state.get("outcome") == "blocked":
+        return END
     if "repair_feedback" in state:
         return "develop" if state["repair_feedback"] else "check"
     return "setup"
@@ -362,16 +456,15 @@ def build(checkpointer):
     graph.add_node("setup", setup)
     graph.add_node("plan", plan)
     graph.add_node("approve", approve, destinations=("plan", "develop", END))
-    graph.add_node("develop", develop)
+    graph.add_node("develop", develop, destinations=("check", END))
     graph.add_node("check", check, destinations=("develop", "review", "retry_check", END))
     graph.add_node("retry_check", retry_check, destinations=("check",))
     graph.add_node("review", review, destinations=("develop", "deliver", "review", END))
     graph.add_node("deliver", deliver)
     graph.add_node("remember", remember)
-    graph.add_conditional_edges(START, _entry, ["setup", "develop", "check"])
+    graph.add_conditional_edges(START, _entry, ["setup", "develop", "check", END])
     graph.add_edge("setup", "plan")
     graph.add_edge("plan", "approve")
-    graph.add_edge("develop", "check")
     graph.add_edge("deliver", "remember")
     graph.add_edge("remember", END)
     return graph.compile(checkpointer=checkpointer)
