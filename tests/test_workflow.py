@@ -48,6 +48,39 @@ def project(tmp_path, monkeypatch, capsys):
     return repo, start, call
 
 
+@pytest.mark.parametrize("leftover", ["empty", "stray", "file", "symlink"])
+def test_setup_recovers_interrupted_worktree_add(project, tmp_path, leftover):
+    repo, _, _ = project
+    git(repo, "commit", "--allow-empty", "-m", "Base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    directory = tmp_path / "state" / "runs" / "example"
+    directory.mkdir(parents=True)
+    checkpoint = directory / "state.db"
+    checkpoint.write_text("saved")
+    path = directory / "worktree"
+    if leftover == "file":
+        path.write_text("interrupted")
+    elif leftover == "symlink":
+        path.symlink_to(directory)
+    else:
+        path.mkdir()
+        if leftover == "stray":
+            (path / "stray").write_text("interrupted")
+
+    state = workflow.Run(run_id="example", repo=str(repo), worktree=str(path),
+                         branch="patchloop-example", base=base)
+    workflow.setup(state)
+    assert checkpoint.read_text() == "saved"
+    assert (path / ".git").is_file()
+    assert git(path, "branch", "--show-current").strip() == state["branch"]
+    assert git(path, "rev-parse", "HEAD").strip() == base
+    assert not git(path, "status", "--porcelain")
+
+    (path / "edit").write_text("keep")
+    workflow.setup(state)
+    assert (path / "edit").read_text() == "keep"
+
+
 def test_verified_patch_includes_gitlinks_and_binary_changes(project, monkeypatch):
     repo, start, _ = project
     git(repo, "commit", "--allow-empty", "-m", "v1")

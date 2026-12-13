@@ -3,9 +3,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from patchloop import agents, github, memory
 from patchloop.cli import main
-from patchloop.runtime import git
+from patchloop.runtime import PatchloopError, git
 
 
 def _exercise_github_publication(repo, run, tmp_path, monkeypatch, call):
@@ -48,6 +50,45 @@ def _exercise_github_publication(repo, run, tmp_path, monkeypatch, call):
     worktree = Path(run["worktree"])
     git(worktree, "commit", "--allow-empty", "-m", "Drift after review")
     assert "reviewed commit" in call(*command, expected=1)["error"]
+
+
+@pytest.mark.parametrize("conflict, message", [
+    ("base", "base branch moved after the preview"),
+    ("branch", "remote patch branch points at a different commit"),
+    ("pr", "open PR uses this branch with a different commit"),
+])
+def test_publish_rejects_remote_conflicts(tmp_path, monkeypatch, conflict, message):
+    refs = {"refs/heads/main": "base"}
+    pulls = []
+
+    def local_git(path, *args):
+        if args[0] == "remote":
+            return "https://github.com/example/project.git"
+        if args[0] == "rev-parse":
+            return "reviewed"
+        if args[0] == "check-ref-format":
+            return ""
+        assert args[0] == "ls-remote", args
+        ref = args[-1]
+        return f"{refs[ref]}\t{ref}\n" if ref in refs else ""
+
+    def fake_gh(path, *args, body=None):
+        assert args[:2] == ("pr", "list"), args
+        return json.dumps(pulls)
+
+    monkeypatch.setattr(github, "git", local_git)
+    monkeypatch.setattr(github, "_gh", fake_gh)
+    state = {"branch": "patch", "base": "base", "reviewed_commit": "reviewed", "summary": "Update"}
+    draft = github.preview(state, tmp_path, "origin", "main")
+    if conflict == "base":
+        refs["refs/heads/main"] = "other"
+    elif conflict == "branch":
+        refs["refs/heads/patch"] = "other"
+    else:
+        pulls.append({"isCrossRepository": False, "headRefOid": "other",
+                      "url": "https://github.com/example/project/pull/1"})
+    with pytest.raises(PatchloopError, match=message):
+        github.publish(tmp_path, draft)
 
 
 def test_registered_agent_runs_in_a_separate_worktree(tmp_path, monkeypatch, capsys):
@@ -192,6 +233,23 @@ def test_codex_adapter_uses_schema_and_read_only_review(tmp_path, monkeypatch):
     result, metadata = agents.invoke(config, "review", "Review the change", agents.REVIEW_SCHEMA, tmp_path)
     assert result["approved"]
     assert metadata["usage"] == usage
+
+
+def test_custom_review_arguments_and_memory_defaults(tmp_path, monkeypatch):
+    response = {"approved": False, "findings": ["Missing input validation"]}
+
+    def fake_execute(argv, cwd, *, prompt, **kwargs):
+        assert prompt is None
+        assert argv[:3] == ["custom", "review", "audit"]
+        assert len(argv) == 4 and argv[3].startswith("Review the change\n")
+        assert json.dumps(agents.REVIEW_SCHEMA) in argv[3]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(response), "")
+
+    monkeypatch.setattr(agents, "execute", fake_execute)
+    agent = {"name": "custom", "protocol": "custom", "model": "audit",
+             "command": ["custom", "{role}", "{model}", "{prompt}"]}
+    result, _ = agents.invoke(agent, "review", "Review the change", agents.REVIEW_SCHEMA, tmp_path)
+    assert result == {**response, "memory_notes": [], "memory_workflows": []}
 
 
 def test_memory_bounds_keep_manual_entries_and_limit_model_context(tmp_path):
