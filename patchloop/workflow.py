@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -118,6 +119,14 @@ def _assert_base(state: Run) -> Path:
 def setup(state: Run) -> dict:
     progress.step(f"Preparing worktree for {state['run_id']}")
     path = Path(state["worktree"])
+    # An interrupted worktree add can leave a partial checkout behind.
+    if (path.exists() or path.is_symlink()) and not (path / ".git").exists():
+        if path.name != "worktree" or path.parent.resolve() != path.parent.absolute():
+            raise PatchloopError("Unexpected run worktree path. Refusing cleanup.")
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
     if not path.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         git(Path(state["repo"]), "worktree", "add", "-b", state["branch"], str(path), state["base"])

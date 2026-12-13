@@ -12,9 +12,13 @@ Describe a change in your own words. Patchloop asks a coding agent to plan it, g
 
 You approve the plan, keep working in your checkout, and decide whether to bring the result into your branch or open a draft pull request.
 
+## Requirements
+
+Patchloop requires a POSIX system (Linux or macOS), Python 3.12+, Git with an author identity and a signed-in coding agent. Windows is not supported.
+
 ## Quick start
 
-You need Python 3.12+, Git with an author identity and a signed-in coding agent. Patchloop defaults to Codex. You can also use Claude Code or [register another agent](docs/guide.md#choose-or-add-an-agent).
+Patchloop defaults to Codex. You can also use Claude Code or [register another agent](docs/guide.md#choose-or-add-an-agent).
 
 **1. Install from a clone of this repository.**
 

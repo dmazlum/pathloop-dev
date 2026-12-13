@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop import agents, doctor, usage, workflow
+from patchloop import agents, doctor, memory, progress, usage, workflow
 from patchloop.cli import _print_status, main
 from patchloop.runtime import PatchloopError, git
 
@@ -59,6 +59,26 @@ print(json.dumps(result))
     for name in ("local", "planner", "reviewer"):
         call("agent", "add", name, "--", sys.executable, str(agent))
     return repo, commit, call
+
+
+def test_module_help():
+    result = subprocess.run([sys.executable, "-m", "patchloop", "--help"],
+                            check=True, capture_output=True, text=True)
+    assert "usage: patchloop" in result.stdout
+
+
+def test_memory_forget_unknown_id(project):
+    _, _, call = project
+    result = call("memory", "forget", "unknown-id", code=1)
+    assert "Unknown memory entry: unknown-id" in result["error"]
+
+
+def test_memory_add_rejects_full_manual_store(project):
+    repo, _, call = project
+    entries = [memory.add(repo, "note", f"Manual note {i}") for i in range(memory.MAX_ENTRIES)]
+    result = call("memory", "add", "One more", code=1)
+    assert "full of manual entries" in result["error"]
+    assert memory.load(repo) == entries
 
 
 def test_roles_limits_live_output_and_rates_are_frozen(project):
@@ -161,6 +181,29 @@ def test_doctor_node_warning_uses_committed_dependencies_once(project, monkeypat
     (repo / "package.json").write_text("{}" if warnings else '{"devDependencies":{"local":"1"}}')
     reports = call("doctor")["diagnostics"]
     assert sum(row["name"] == "node_modules" for row in reports) == warnings
+
+
+def test_doctor_reports_git_version_and_author(project):
+    repo, commit, call = project
+    commit("checks=[]")
+    row, = [row for row in call("doctor")["diagnostics"] if row["name"] == "git"]
+    assert row["status"] == "PASS"
+    assert git(repo, "--version").strip() in row["detail"]
+    assert "Tests <test@example.invalid>" in row["detail"]
+
+
+def test_doctor_reports_missing_identity_once(project, monkeypatch):
+    repo, commit, call = project
+    commit("checks=[]")
+    monkeypatch.delenv("GIT_AUTHOR_NAME")
+    monkeypatch.delenv("GIT_AUTHOR_EMAIL")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    git(repo, "config", "user.useConfigOnly", "true")
+    result = call("doctor", code=1)
+    row, = [row for row in result["diagnostics"] if row["name"] == "git"]
+    assert row["status"] == "FAIL"
+    assert "identity is missing" in row["detail"]
 
 
 def test_doctor_login_probe_is_deduplicated_and_private(project, monkeypatch):
@@ -532,6 +575,25 @@ def test_apply_refuses_moved_base(project):
     current = git(repo, "rev-parse", "HEAD")
     assert "HEAD moved" in call("apply", done["run_id"], code=1)["error"]
     assert git(repo, "rev-parse", "HEAD") == current
+
+
+@pytest.mark.parametrize("first", [b"one\n", b"one\ntw"])
+def test_live_communicate_forwards_cumulative_output_once(first, capsys):
+    output = ("one\ntwo\nthree\n", "")
+    chunks = iter([(first, ""), (b"one\ntwo\n", "[stdout] one\n"), (None, "[stdout] two\n")])
+
+    class Process:
+        def communicate(self, prompt, timeout):
+            assert timeout == 0.25
+            chunk, expected = next(chunks)
+            assert capsys.readouterr().err == expected
+            if chunk is None:
+                return output
+            raise subprocess.TimeoutExpired(["check"], timeout, output=chunk)
+
+    with progress.reporting(live=True, interactive=False):
+        assert progress.communicate(Process(), None, 10, "check") == output
+    assert capsys.readouterr().err == "[stdout] three\n"
 
 
 def test_live_check_streams_before_exit_without_corrupting_json(project):

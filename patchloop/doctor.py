@@ -24,14 +24,18 @@ def diagnose(home: Path, repo: Path, args) -> dict:
             return False
 
     try:
+        version = git(repo, "--version").strip()
         base = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
-        record("git", "PASS", f"{repo} at {base}")
-        git(repo, "var", "GIT_AUTHOR_IDENT")
-        git(repo, "var", "GIT_COMMITTER_IDENT")
-        record("identity", "PASS", "Git author and committer are configured.")
     except PatchloopError as error:
         record("git", "FAIL", str(error))
         return {"status": "error", "diagnostics": reports}
+    try:
+        author = git(repo, "var", "GIT_AUTHOR_IDENT").strip().rsplit(" ", 2)[0]
+        git(repo, "var", "GIT_COMMITTER_IDENT")
+    except PatchloopError as error:
+        record("git", "FAIL", f"Git identity is missing. {error}")
+        return {"status": "error", "diagnostics": reports}
+    record("git", "PASS", f"{version}, {author}, {repo} at {base}")
     try:
         settings = config.settings(repo, base, args)
         entries = agents.registry(home)
